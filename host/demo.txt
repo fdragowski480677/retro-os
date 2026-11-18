@@ -1,0 +1,6 @@
+? "{INV}HELLO{INV} FROM RETRO OS!"
+? 6*7, $9C40, FRE(0)
+? CHR$(17);CHR$(18);CHR$(18);CHR$(5);" ";CHR$(0);CHR$(96);CHR$(123);CHR$(16);" ";CHR$(20);CHR$(8);CHR$(10)
+? PEEK(710), PEEK(20)
+PRNT 1
+? 1/0
