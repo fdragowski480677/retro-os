@@ -1,19 +1,178 @@
-/* keyboard.c - PS/2 keyboard driver.
- *
- * The keyboard controller raises IRQ 1 for every key press AND release and
- * we read a "scan code" (set 1) from port 0x60. We translate scan codes to
- * ATASCII ourselves, the Atari way: Ctrl+letter gives graphics characters,
- * CAPS is on at power-up, F1 toggles inverse video (the Atari key). */
+/* keyboard.c - PS/2 keyboard -> Atari key codes, and the K: device. */
 #include "keyboard.h"
-#include "idt.h"
+#include "atari.h"
+#include "arch.h"
 #include "io.h"
 #include "memmap.h"
-#include "editor.h"
+#include "sound.h"
+#ifndef HOST_SIM
+#include "idt.h"
+#endif
+
+/* The Atari key table (KEYDEF): ATASCII for each of the 64 key codes,
+ * plain / with SHIFT / with CONTROL. $80 = no character, $81 = inverse
+ * key, $82 = CAPS, $83 = Shift+CAPS, $84 = Ctrl+CAPS, $85 = Ctrl+3 (EOF). */
+static const uint8_t keydef[192] = {
+    /*  L    J    ;    F1   F2   K    +    *  */
+    0x6C,0x6A,0x3B,0x80,0x80,0x6B,0x2B,0x2A,
+    /*  O         P    U   Ret   I    -    =  */
+    0x6F,0x80,0x70,0x75,0x9B,0x69,0x2D,0x3D,
+    /*  V  Help   C    F3   F4   B    X    Z  */
+    0x76,0x80,0x63,0x80,0x80,0x62,0x78,0x7A,
+    /*  4         3    6   Esc   5    2    1  */
+    0x34,0x80,0x33,0x36,0x1B,0x35,0x32,0x31,
+    /*  ,  Spc    .    N         M    /   Inv */
+    0x2C,0x20,0x2E,0x6E,0x80,0x6D,0x2F,0x81,
+    /*  R         E    Y   Tab   T    W    Q  */
+    0x72,0x80,0x65,0x79,0x7F,0x74,0x77,0x71,
+    /*  9         0    7   Bks   8    <    >  */
+    0x39,0x80,0x30,0x37,0x7E,0x38,0x3C,0x3E,
+    /*  F    H    D        Caps  G    S    A  */
+    0x66,0x68,0x64,0x80,0x82,0x67,0x73,0x61,
+    /* SHIFT */
+    0x4C,0x4A,0x3A,0x80,0x80,0x4B,0x5C,0x5E, 0x4F,0x80,0x50,0x55,0x9B,0x49,0x5F,0x7C,
+    0x56,0x80,0x43,0x80,0x80,0x42,0x58,0x5A, 0x24,0x80,0x23,0x26,0x1B,0x25,0x22,0x21,
+    0x5B,0x20,0x5D,0x4E,0x80,0x4D,0x3F,0x80, 0x52,0x80,0x45,0x59,0x9F,0x54,0x57,0x51,
+    0x28,0x80,0x29,0x27,0x9C,0x40,0x7D,0x9D, 0x46,0x48,0x44,0x80,0x83,0x47,0x53,0x41,
+    /* CONTROL */
+    0x0C,0x0A,0x7B,0x80,0x80,0x0B,0x1E,0x1F, 0x0F,0x80,0x10,0x15,0x9B,0x09,0x1C,0x1D,
+    0x16,0x80,0x03,0x80,0x80,0x02,0x18,0x1A, 0x80,0x80,0x85,0x80,0x1B,0x80,0xFD,0x80,
+    0x00,0x20,0x60,0x0E,0x80,0x0D,0x80,0x80, 0x12,0x80,0x05,0x19,0x9E,0x14,0x17,0x11,
+    0x80,0x80,0x80,0x80,0xFE,0x80,0x7D,0xFF, 0x06,0x08,0x04,0x80,0x84,0x07,0x13,0x01,
+};
+
+#define KEY_SHIFT 0x40
+#define KEY_CTRL  0x80
+#define K_UP      (14 | KEY_CTRL)
+#define K_DOWN    (15 | KEY_CTRL)
+#define K_LEFT    (6 | KEY_CTRL)
+#define K_RIGHT   (7 | KEY_CTRL)
+#define K_RETURN  12
+#define K_BKSP    52
+#define K_TAB     44
+#define K_ESC     28
+#define K_SPACE   33
+#define K_CAPS    60
+#define K_INVERSE 39
+#define K_HELP    17
+
+static int8_t code_for[128];                /* ATASCII -> key code (+$40 if shifted) */
+static volatile uint8_t last_code = 0xFF;
+static volatile int consol_keys;            /* bit 0 START, 1 SELECT, 2 OPTION */
+static volatile int stick_bits;             /* bit 0 up, 1 down, 2 left, 3 right */
+static volatile int fire, key_down, reset_request;
+
+int kbd_code_for_char(uint8_t c)
+{
+    return c < 128 ? code_for[c] : -1;
+}
+
+static void build_tables(void)
+{
+    for (int c = 0; c < 128; c++)
+        code_for[c] = -1;
+    for (int i = 127; i >= 0; i--) {        /* prefer unshifted keys */
+        uint8_t a = keydef[i];
+        if (a < 0x80)
+            code_for[a] = (int8_t)i;
+    }
+}
+
+int kbd_consol(void)    { return 7 & ~consol_keys; }
+int kbd_trigger(void)   { return fire; }
+uint8_t kbd_last_code(void) { return last_code; }
+int kbd_key_down(void)  { return key_down; }
+
+int kbd_stick(void)
+{
+    return 15 & ~stick_bits;
+}
+
+void kbd_press(int code)
+{
+    if ((code & 0x3F) == 31 && (code & KEY_CTRL) && !(code & KEY_SHIFT)) {
+        vmem[SSFLAG] ^= 0xFF;               /* Ctrl+1: stop/start the screen */
+        return;
+    }
+    last_code = (uint8_t)code;
+    vmem[CH] = (uint8_t)code;
+    vmem[ATRACT] = 0;
+}
+
+int kbd_take_reset(void)
+{
+    int r = reset_request;
+    reset_request = 0;
+    return r;
+}
+
+/* ---- K: --------------------------------------------------------------- */
+
+static int is_control(uint8_t c)            /* not affected by inverse video */
+{
+    uint8_t b = c & 0x7F;
+    return (b >= 0x1B && b <= 0x1F) || b >= 0x7D;
+}
+
+int k_get(uint8_t *out)
+{
+    for (;;) {
+        while (vmem[CH] == 0xFF) {
+            if (vmem[BRKKEY] == 0) {
+                vmem[BRKKEY] = 0x80;
+                return 128;
+            }
+            kbd_idle();
+        }
+        uint8_t code = vmem[CH];
+        vmem[CH] = 0xFF;
+        if (!vmem[NOCLIK])
+            sound_click();
+        if (code >= 0xC0)                   /* Ctrl+Shift: click only */
+            continue;
+        uint8_t c = keydef[(code & 0x3F) + ((code & KEY_CTRL) ? 128 : (code & KEY_SHIFT) ? 64 : 0)];
+        switch (c) {
+        case 0x80:
+            continue;
+        case 0x81:
+            vmem[INVFLG] ^= 0x80;
+            continue;
+        case 0x82:                          /* XL/XE: CAPS toggles caps on/off */
+            vmem[SHFLOK] = vmem[SHFLOK] ? 0 : 0x40;
+            kbd_update_leds();
+            continue;
+        case 0x83:
+            vmem[SHFLOK] = 0x40;
+            kbd_update_leds();
+            continue;
+        case 0x84:
+            vmem[SHFLOK] = 0x80;
+            kbd_update_leds();
+            continue;
+        case 0x85:
+            return 136;
+        }
+        if (c >= 'a' && c <= 'z') {
+            if (vmem[SHFLOK] & 0x40)
+                c -= 32;
+            else if (vmem[SHFLOK] & 0x80)
+                c &= 0x1F;
+        }
+        if (vmem[INVFLG] && !is_control(c))
+            c ^= 0x80;
+        vmem[ATACHR] = c;
+        *out = c;
+        return 0;
+    }
+}
+
+#ifndef HOST_SIM
+/* ---- PS/2 hardware ------------------------------------------------------ */
 
 #define KBD_DATA    0x60
 #define KBD_STATUS  0x64
 
-/* Scan code set 1, index = scan code, for codes 0x00..0x39. */
+/* US layout, scan code set 1, codes 0x00..0x39 */
 static const char normal_map[] =
     "\0\x1b" "1234567890-=\b\t"
     "qwertyuiop[]\n\0"
@@ -25,18 +184,7 @@ static const char shift_map[] =
     "ASDFGHJKL:\"~\0|"
     "ZXCVBNM<>?\0*\0 ";
 
-static volatile uint8_t queue[32];
-static volatile unsigned q_head, q_tail;
-static int shift, ctrl, extended, pause_skip;
-
-static void push_key(uint8_t c)
-{
-    unsigned next = (q_head + 1) % sizeof queue;
-    if (next != q_tail) {               /* drop keys if the buffer is full */
-        queue[q_head] = c;
-        q_head = next;
-    }
-}
+static int lshift, rshift, lctrl, rctrl, lalt, extended, pause_skip;
 
 static void wait_input_empty(void)
 {
@@ -48,124 +196,135 @@ void kbd_update_leds(void)
 {
     uint32_t flags = irq_save();
     wait_input_empty();
-    outb(KBD_DATA, 0xED);               /* "set LEDs" command */
+    outb(KBD_DATA, 0xED);
     wait_input_empty();
-    outb(KBD_DATA, vmem[SHFLOK] == 64 ? 4 : 0);   /* bit 2 = CAPS LOCK */
+    outb(KBD_DATA, (vmem[SHFLOK] & 0x40) ? 4 : 0);
     irq_restore(flags);
 }
 
-/* Keys that work the same with or without the 0xE0 prefix (arrows etc.
- * on the numeric keypad arrive without it). Returns -1 if not one. */
-static int edit_key(uint8_t sc)
+static int stick_bit(uint8_t sc)
 {
     switch (sc) {
-    case 0x48: return A_UP;
-    case 0x50: return A_DOWN;
-    case 0x4B: return A_LEFT;
-    case 0x4D: return A_RIGHT;
-    case 0x47: return A_CLEAR;                       /* Home  = CLEAR  */
-    case 0x52: return shift ? A_INS_LINE : A_INS_CHAR; /* Insert */
-    case 0x53: return shift ? A_DEL_LINE : A_DEL_CHAR; /* Delete */
-    default:   return -1;
+    case 0x48: return 1;
+    case 0x50: return 2;
+    case 0x4B: return 4;
+    case 0x4D: return 8;
+    default:   return 0;
     }
 }
 
-static int translate(uint8_t sc)
+static int translate(uint8_t sc, int shift, int ctrl)
 {
-    int c = edit_key(sc);
-    if (c >= 0)
-        return c;
-    if (extended)
-        return sc == 0x1C ? A_EOL : sc == 0x35 ? '/' : -1;
-
-    if (sc == 0x3A) {                   /* CAPS LOCK */
-        vmem[SHFLOK] = vmem[SHFLOK] == 64 ? 0 : 64;
-        kbd_update_leds();
-        return -1;
+    switch (sc) {                           /* keys that ignore the 0xE0 prefix */
+    case 0x48: return K_UP;
+    case 0x50: return K_DOWN;
+    case 0x4B: return K_LEFT;
+    case 0x4D: return K_RIGHT;
+    case 0x47: return 54 | KEY_SHIFT;                       /* Home = CLEAR */
+    case 0x52: return 55 | (shift ? KEY_SHIFT : KEY_CTRL);  /* Insert */
+    case 0x53: return 52 | (shift ? KEY_SHIFT : KEY_CTRL);  /* Delete */
     }
-    if (sc == 0x3B) {                   /* F1 = inverse video toggle */
-        vmem[INVFLG] ^= 0x80;
-        return -1;
+    int mods = (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0);
+    if (extended)
+        return sc == 0x1C ? K_RETURN | mods : sc == 0x35 ? code_for['/'] : -1;
+    switch (sc) {
+    case 0x1C: return K_RETURN | mods;
+    case 0x0E: return K_BKSP | mods;
+    case 0x0F: return K_TAB | mods;
+    case 0x01: return K_ESC | mods;
+    case 0x39: return K_SPACE | mods;
+    case 0x3A: return K_CAPS | mods;
+    case 0x29:
+    case 0x3B: return K_INVERSE;
     }
     if (sc >= sizeof normal_map - 1)
         return -1;
-
-    c = (uint8_t)normal_map[sc];
-    switch (c) {
-    case 0:    return -1;
-    case 0x1b: return A_ESC;
-    case '\n': return A_EOL;
-    case '\t': return A_TAB;
-    case '\b': return shift ? A_DEL_LINE : ctrl ? A_DEL_CHAR : A_BACKSPACE;
+    uint8_t base = (uint8_t)normal_map[sc];
+    if (!base)
+        return -1;
+    if (base >= 'a' && base <= 'z')
+        return code_for[base] | mods;
+    if (ctrl) {
+        int code = code_for[base];
+        return code < 0 ? -1 : ((code & 0x3F) | mods);
     }
-
-    if (c >= 'a' && c <= 'z') {
-        if (ctrl)
-            c = c - 'a' + 1;            /* Ctrl+A..Z: graphics characters */
-        else if (shift || vmem[SHFLOK] == 64)
-            c = c - 'a' + 'A';
-    } else if (ctrl) {
-        c = c == ',' ? 0 : c == '.' ? 96 : c == ';' ? 123 : -1;  /* heart, diamond, spade */
-    } else if (shift) {
-        c = (uint8_t)shift_map[sc];
-    }
-    if (c < 0 || c == '`' || c == '{' || c == '}' || c == '~')
-        return -1;                      /* not in ATASCII */
-
-    if (c < A_ESC || (c >= 32 && c < A_CLEAR))
-        c |= vmem[INVFLG] & 0x80;       /* inverse video applies to characters only */
-    return c;
+    uint8_t c = (uint8_t)(shift ? shift_map[sc] : base);
+    return code_for[c];                     /* includes Atari SHIFT if needed */
 }
 
 static void keyboard_irq(struct regs *r)
 {
     (void)r;
     uint8_t sc = inb(KBD_DATA);
-
     if (sc == 0xFA || sc == 0xFE || sc == 0x00 || sc == 0xFF)
-        return;                         /* ACK / resend / error bytes */
-    if (pause_skip) {                   /* Pause sends E1 1D 45 E1 9D C5 */
+        return;
+    if (pause_skip) {
         pause_skip--;
         return;
     }
-    if (sc == 0xE1) { pause_skip = 5; return; }
-    if (sc == 0xE0) { extended = 1; return; }
-
+    if (sc == 0xE1) {                       /* Pause key: BREAK */
+        pause_skip = 5;
+        vmem[BRKKEY] = 0;
+        return;
+    }
+    if (sc == 0xE0) {
+        extended = 1;
+        return;
+    }
     int released = sc & 0x80;
     sc &= 0x7F;
+    int down = !released;
 
-    if (sc == 0x1D) {                   /* left or right Ctrl */
-        ctrl = !released;
-    } else if ((sc == 0x2A || sc == 0x36) && !extended) {
-        shift = !released;              /* E0 2A is a fake shift - ignore it */
-    } else if (!released) {
-        int c = translate(sc);
-        if (c >= 0)
-            push_key((uint8_t)c);
+    switch (sc) {
+    case 0x2A: if (!extended) lshift = down; goto done;
+    case 0x36: rshift = down; goto done;
+    case 0x1D: if (extended) { rctrl = down; fire = rctrl || lalt; } else lctrl = down; goto done;
+    case 0x38: if (!extended) { lalt = down; fire = rctrl || lalt; } goto done;
+    case 0x3C: consol_keys = down ? consol_keys | 1 : consol_keys & ~1; goto done;
+    case 0x3D: consol_keys = down ? consol_keys | 2 : consol_keys & ~2; goto done;
+    case 0x3E: consol_keys = down ? consol_keys | 4 : consol_keys & ~4; goto done;
     }
+    if (stick_bit(sc))
+        stick_bits = down ? stick_bits | stick_bit(sc) : stick_bits & ~stick_bit(sc);
+    key_down = down;
+    if (down) {
+        int shift = lshift || rshift, ctrl = lctrl || rctrl;
+        if (sc == 0x3F)
+            reset_request = shift ? 2 : 1;                  /* F5 */
+        else if (sc == 0x40)
+            vmem[HELPFG] = (uint8_t)(K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0));
+        else if (sc == 0x41)
+            vmem[BRKKEY] = 0;                               /* F7 = BREAK */
+        else {
+            int code = translate(sc, shift, ctrl);
+            if (code >= 0)
+                kbd_press(code);
+        }
+    }
+done:
     extended = 0;
 }
 
 void kbd_init(void)
 {
-    while (inb(KBD_STATUS) & 1)         /* throw away anything pending */
+    build_tables();
+    while (inb(KBD_STATUS) & 1)
         inb(KBD_DATA);
     irq_install(1, keyboard_irq);
     kbd_update_leds();
 }
 
-int kbd_getkey(void)
+void kbd_idle(void)
 {
-    for (;;) {
-        cpu_cli();
-        if (q_head != q_tail) {
-            uint8_t c = queue[q_tail];
-            q_tail = (q_tail + 1) % sizeof queue;
-            cpu_sti();
-            memmap_key_pressed();
-            return c;
-        }
-        cpu_sti_hlt();                  /* sleep until the next interrupt */
-        memmap_idle();
-    }
+    cpu_sti_hlt();
+    memmap_service();
+    if (reset_request)
+        os_reset(kbd_take_reset());
 }
+#else
+/* host simulator: input comes from host/sim.c */
+void sim_kbd_init(void) { build_tables(); }
+void sim_set_consol(int bits) { consol_keys = bits; }
+void sim_set_stick(int bits, int trig) { stick_bits = bits; fire = trig; }
+void sim_request_reset(int how) { reset_request = how; }
+#endif

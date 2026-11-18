@@ -1,8 +1,9 @@
 /* timer.c - the 8253/8254 PIT, programmed to interrupt 1000 times a second.
- * Every 20th tick is our "vertical blank" (50 Hz, like a PAL Atari). */
+ * Every 20th tick is the "vertical blank" (50 Hz, like a PAL Atari). */
 #include "arch.h"
 #include "idt.h"
 #include "io.h"
+#include "keyboard.h"
 #include "memmap.h"
 #include "sound.h"
 
@@ -35,4 +36,11 @@ void timer_init(void)
     outb(0x40, div & 0xFF);
     outb(0x40, (div >> 8) & 0xFF);
     irq_install(0, timer_irq);
+}
+
+void delay_ms(uint32_t ms)
+{
+    uint32_t end = ticks + ms;
+    while ((int32_t)(ticks - end) < 0)
+        kbd_idle();
 }

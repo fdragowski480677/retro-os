@@ -5,6 +5,10 @@
 
 void timer_init(void);
 uint32_t timer_ticks(void);            /* milliseconds since boot */
-void system_reboot(void) __attribute__((noreturn));
+void delay_ms(uint32_t ms);            /* waits; RESET still works */
+
+/* RESET key: 1 = warm start (program kept), 2 = power off/on. */
+void os_reset(int how) __attribute__((noreturn));
+void os_check_reset(void);
 
 #endif

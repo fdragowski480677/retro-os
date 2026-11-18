@@ -1,37 +1,61 @@
-/* kmain.c - where the C part of the kernel starts (called from entry.S). */
+/* kmain.c - power on, RESET and the hand-over to BASIC.
+ *
+ * Like a 65XE with no disk drive: the OS initialises itself, opens the
+ * screen editor and starts the built-in BASIC, which prints READY.
+ * RESET (F5) keeps the BASIC program; Shift+F5 is like switching the
+ * computer off and on again. */
 #include "arch.h"
-#include "editor.h"
+#include "basic.h"
+#include "cio.h"
 #include "idt.h"
 #include "io.h"
+#include "kjmp.h"
 #include "keyboard.h"
 #include "memmap.h"
-#include "shell.h"
 #include "video.h"
+
+static kjmp_buf restart;
+
+static void fpu_init(void)
+{
+    uint32_t cr0;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~(1u << 2);                  /* EM: FPU instructions are not emulated */
+    cr0 |= (1u << 1) | (1u << 5);       /* MP, NE */
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0));
+    __asm__ volatile ("fninit");
+}
 
 void kmain(void)
 {
-    memmap_init();          /* default colours, margins, CAPS on    */
-    video_init();           /* palette + clear the screen           */
-    memmap_apply_colors();
-    e_init();               /* screen editor: empty screen, cursor  */
-    idt_init();             /* interrupts: exceptions + PIC remap   */
-    timer_init();           /* IRQ 0: 1000 Hz                       */
-    kbd_init();             /* IRQ 1: keyboard                      */
-    cpu_sti();              /* let the interrupts in                */
-    shell_run();            /* never returns                        */
+    fpu_init();
+    video_init();
+    idt_init();
+    timer_init();
+    kbd_init();
+    cpu_sti();
+
+    int how = ksetjmp(restart);         /* 0 = power on, 1 = RESET, 2 = cold start */
+    cpu_sti();
+    if (how == 1)
+        memmap_warm();
+    else
+        memmap_cold();
+    cio_reset();                        /* IOCB #0 = E:, GRAPHICS 0 */
+    if (how == 1)
+        basic_warm();
+    else
+        basic_cold();
 }
 
-void system_reboot(void)
+void os_reset(int how)
 {
-    cpu_cli();
-    for (int i = 0; i < 100000 && (inb(0x64) & 2); i++)
-        ;
-    outb(0x64, 0xFE);       /* keyboard controller: pulse the CPU reset line */
+    klongjmp(restart, how == 1 ? 1 : 2);
+}
 
-    /* If that didn't work: load an empty IDT and cause an interrupt.
-     * The CPU can't handle it, triple-faults, and resets. */
-    struct { uint16_t limit; uint32_t base; } __attribute__((packed)) none = { 0, 0 };
-    __asm__ volatile ("lidt %0; int3" : : "m"(none));
-    for (;;)
-        __asm__ volatile ("hlt");
+void os_check_reset(void)
+{
+    int r = kbd_take_reset();
+    if (r)
+        os_reset(r);
 }

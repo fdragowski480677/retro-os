@@ -1,9 +1,31 @@
-/* keyboard.h - PS/2 keyboard ("K:" device), delivers ATASCII codes. */
+/* keyboard.h - the Atari keyboard, console keys and joystick on a PC.
+ *
+ * Like the Atari, the interrupt only stores an Atari key code in CH (764);
+ * the K: device turns it into ATASCII using the key table, SHFLOK (CAPS)
+ * and INVFLG. PC keys are mapped by the character they produce, so
+ * Shift+2 gives '@' even though the Atari has '@' on Shift+8.
+ *
+ *   F2 START  F3 SELECT  F4 OPTION  F5 RESET (Shift+F5: power off/on)
+ *   F6 HELP   F7 or Pause: BREAK    F1 or `: the Atari (inverse video) key
+ *   arrows: cursor keys and joystick 0, Right Ctrl / Left Alt: fire
+ */
 #ifndef KEYBOARD_H
 #define KEYBOARD_H
+#include <stdint.h>
 
 void kbd_init(void);
-int  kbd_getkey(void);        /* waits (CPU halted) until a key is pressed */
-void kbd_update_leds(void);   /* CAPS LOCK LED follows SHFLOK (702)       */
+void kbd_update_leds(void);
+int  kbd_consol(void);           /* CONSOL value: 7 = no console key down */
+int  kbd_stick(void);            /* joystick 0 nibble: 15 = centre */
+int  kbd_trigger(void);          /* 1 = fire button down */
+uint8_t kbd_last_code(void);     /* KBCODE */
+int  kbd_key_down(void);
+int  kbd_code_for_char(uint8_t atascii);   /* Atari key code that types it, -1 if none */
+void kbd_press(int code);        /* store a key code in CH like the IRQ does */
+int  kbd_take_reset(void);       /* 0 none, 1 RESET, 2 power cycle */
+void kbd_idle(void);             /* wait for something to happen */
+
+/* K: device. Returns 0, 128 (BREAK) or 136 (Ctrl+3, end of file). */
+int  k_get(uint8_t *atascii);
 
 #endif

@@ -1,26 +1,26 @@
+/* editor.c - the Atari screen editor (E:).
+ *
+ * All state lives in the Atari memory, like in the OS: the cursor in
+ * ROWCRS/COLCRS, margins in LMARGN/RMARGN, logical lines in LOGMAP, tab
+ * stops in TABMAP. The cursor is the character under it with bit 7
+ * flipped; OLDCHR/OLDADR remember the original.
+ */
 #include "editor.h"
-#include "memmap.h"
-#include "video.h"
+#include "atari.h"
+#include "display.h"
 #include "keyboard.h"
+#include "memmap.h"
 #include "sound.h"
 #include "lib.h"
 
-#define SCR  (vmem + SCREEN_ADDR)       /* 40x24 bytes of internal codes */
-#define ROW  vmem[ROWCRS]
-#define COL  vmem[COLCRS]
+#define ROW   vmem[ROWCRS]
+#define COL   vmem[COLCRS]
 
-/* Logical lines: like the Atari, one line of input can span up to three
- * screen rows. line_start[r] is 1 if row r begins a logical line and 0 if
- * it continues the row above (the Atari keeps this as a bitmap, LOGMAP). */
-#define MAX_ROWS_PER_LINE 3
-static uint8_t line_start[24];
+static int swapped;                     /* using the text window's variables */
+static int cursor_drawn[2];             /* [0] main screen, [1] text window */
+static uint8_t line_buf[128];           /* for e_get_byte */
+static int line_len, line_pos;
 
-static int drawn_row = -1, drawn_col = -1;   /* where the cursor is drawn */
-static int esc_pending;
-
-/* Screen memory holds Atari "internal" codes, not ATASCII:
- *   ATASCII 32..95 -> 0..63,  0..31 -> 64..95,  96..127 -> 96..127
- * Bit 7 (inverse video) is kept as is. */
 static uint8_t to_internal(uint8_t c)
 {
     uint8_t b = c & 0x7F;
@@ -35,285 +35,448 @@ static uint8_t to_atascii(uint8_t c)
     return b | (c & 0x80);
 }
 
-static int lmargin(void)
-{
-    return vmem[LMARGN] > 39 ? 39 : vmem[LMARGN];
-}
-
+static int rows(void)   { return vmem[BOTSCR] ? vmem[BOTSCR] : 24; }
+static int lmargin(void) { return vmem[LMARGN] > 39 ? 39 : vmem[LMARGN]; }
 static int rmargin(void)
 {
     int r = vmem[RMARGN] > 39 ? 39 : vmem[RMARGN];
     return r < lmargin() ? lmargin() : r;
 }
 
-static void clamp_cursor(void)
+static uint16_t cell(int r, int c) { return (uint16_t)(peekw(SAVMSC) + r * 40 + c); }
+
+static void put_cell(int r, int c, uint8_t code)
 {
-    if (ROW > 23) ROW = 23;
-    if (COL > 39) COL = 39;
-    vmem[COLCRS + 1] = 0;
+    uint16_t a = cell(r, c);
+    vmem[a] = code;
+    display_write(a);
 }
 
-static int logical_first(int row)
-{
-    while (row > 0 && !line_start[row])
-        row--;
-    return row;
-}
-
-static int logical_last(int row)
-{
-    while (row < 23 && !line_start[row + 1])
-        row++;
-    return row;
-}
-
-/* The Atari cursor is simply the character under it shown in inverse. */
-static void draw_cell(int row, int col)
-{
-    int cursor = !vmem[CRSINH] && row == ROW && col == COL;
-    video_draw_char(col, row, SCR[row * 40 + col], cursor);
-}
-
-static void draw_rows(int first, int last)
+static void redraw_rows(int first, int last)
 {
     for (int r = first; r <= last; r++)
         for (int c = 0; c < 40; c++)
-            draw_cell(r, c);
+            display_write(cell(r, c));
 }
 
-void e_cursor_update(void)
-{
-    clamp_cursor();
-    if (drawn_row >= 0 && (drawn_row != ROW || drawn_col != COL))
-        draw_cell(drawn_row, drawn_col);       /* un-draw the old cursor */
-    draw_cell(ROW, COL);
-    drawn_row = ROW;
-    drawn_col = COL;
-}
+/* ---- logical lines ------------------------------------------------------ */
 
-void e_redraw_cell(int offset)
+static int is_start(int r)       { return vmem[LOGMAP + r / 8] & (0x80 >> (r % 8)); }
+static void set_start(int r, int on)
 {
-    if (offset >= 0 && offset < SCREEN_SIZE)
-        draw_cell(offset / 40, offset % 40);
-}
-
-void e_redraw_all(void)
-{
-    clamp_cursor();
-    video_clear_border();
-    draw_rows(0, 23);
-    drawn_row = ROW;
-    drawn_col = COL;
-}
-
-static void scroll_up(void)
-{
-    memmove(SCR, SCR + 40, SCREEN_SIZE - 40);
-    memset(SCR + SCREEN_SIZE - 40, 0, 40);    /* internal code 0 = space */
-    memmove(line_start, line_start + 1, 23);
-    line_start[0] = 1;
-    line_start[23] = 1;
-    e_redraw_all();
-}
-
-static void next_row(void)
-{
-    COL = (uint8_t)lmargin();
-    if (ROW < 23)
-        ROW++;
+    uint8_t bit = (uint8_t)(0x80 >> (r % 8));
+    if (on)
+        vmem[LOGMAP + r / 8] |= bit;
     else
-        scroll_up();
+        vmem[LOGMAP + r / 8] &= (uint8_t)~bit;
 }
 
-/* EOL: the next row starts a new logical line. */
-static void newline(void)
+static int lline_first(int r)
 {
-    next_row();
-    line_start[ROW] = 1;
+    while (r > 0 && !is_start(r))
+        r--;
+    return r;
 }
 
-/* Ran past the right margin: continue the logical line on the next row,
- * unless it already has three rows. */
-static void wrap(void)
+static int lline_last(int r)
 {
-    int rows = ROW - logical_first(ROW) + 1;
-    next_row();
-    line_start[ROW] = rows >= MAX_ROWS_PER_LINE;
+    while (r + 1 < rows() && !is_start(r + 1))
+        r++;
+    return r;
 }
+
+static void logmap_shift_up(int first, int count)
+{
+    for (int r = first; r < rows(); r++)
+        set_start(r, r + count < rows() ? is_start(r + count) : 1);
+}
+
+/* ---- context and cursor -------------------------------------------------- */
+
+static void swap_context(void)
+{
+    for (int i = 0; i < 12; i++) {
+        uint8_t t = vmem[ROWCRS + i];
+        vmem[ROWCRS + i] = vmem[TXTROW + i];
+        vmem[TXTROW + i] = t;
+    }
+    vmem[SWPFLG] ^= 0xFF;
+}
+
+static void clamp(void)
+{
+    if (ROW >= rows())
+        ROW = (uint8_t)(rows() - 1);
+    if (COL > 39)
+        COL = 39;
+    vmem[COLCRS + 1] = 0;
+}
+
+static void cursor_off(void)
+{
+    if (cursor_drawn[swapped]) {
+        uint16_t a = peekw(OLDADR);
+        vmem[a] = vmem[OLDCHR];
+        display_write(a);
+        cursor_drawn[swapped] = 0;
+    }
+}
+
+static void cursor_on(void)
+{
+    clamp();
+    if (vmem[CRSINH])
+        return;
+    uint16_t a = cell(ROW, COL);
+    pokew_raw(OLDADR, a);
+    vmem[OLDCHR] = vmem[a];
+    vmem[a] ^= 0x80;
+    display_write(a);
+    cursor_drawn[swapped] = 1;
+}
+
+static void clear_screen(void);
+
+static void enter(void)
+{
+    if (display_mode() != 0 && !display_split())
+        e_open();                           /* no text window: back to GRAPHICS 0 */
+    if (display_split() && !vmem[SWPFLG]) {
+        swap_context();
+        swapped = 1;
+    }
+    cursor_off();
+}
+
+static void leave(void)
+{
+    cursor_on();
+    if (swapped) {
+        swap_context();
+        swapped = 0;
+    }
+}
+
+void e_reset_state(void)
+{
+    cursor_drawn[0] = cursor_drawn[1] = 0;
+    swapped = 0;
+    vmem[ESCFLG] = 0;
+    line_len = line_pos = 0;
+    for (int i = 0; i < 4; i++)
+        vmem[LOGMAP + i] = 0xFF;
+}
+
+void e_open(void)
+{
+    display_open(0, 0, 1);
+    e_reset_state();
+    ROW = 0;
+    COL = (uint8_t)lmargin();
+    e_show_cursor();
+}
+
+void e_show_cursor(void)
+{
+    if (display_mode() != 0 && !display_split())
+        return;
+    int sw = display_split() && !vmem[SWPFLG];
+    if (sw) {
+        swap_context();
+        swapped = 1;
+    }
+    cursor_off();
+    leave();
+}
+
+/* ---- screen operations ------------------------------------------------------ */
 
 static void clear_screen(void)
 {
-    memset(SCR, 0, SCREEN_SIZE);
-    memset(line_start, 1, sizeof line_start);
+    memset(vmem + cell(0, 0), 0, (size_t)rows() * 40);
+    for (int r = 0; r < rows(); r++)
+        set_start(r, 1);
+    redraw_rows(0, rows() - 1);
     ROW = 0;
     COL = (uint8_t)lmargin();
-    e_redraw_all();
 }
 
-void e_init(void)
+static void delete_rows(int first, int count)
 {
-    clear_screen();
+    int n = rows();
+    memmove(vmem + cell(first, 0), vmem + cell(first + count, 0), (size_t)(n - first - count) * 40);
+    memset(vmem + cell(n - count, 0), 0, (size_t)count * 40);
+    logmap_shift_up(first, count);
+    redraw_rows(first, n - 1);
 }
 
-void e_putglyph(uint8_t c)
+/* Delete the logical line containing row r; returns how many rows went. */
+static int delete_logical_line(int r)
 {
-    clamp_cursor();
-    SCR[ROW * 40 + COL] = to_internal(c);
-    draw_cell(ROW, COL);
+    int first = lline_first(r), count = lline_last(r) - first + 1;
+    delete_rows(first, count);
+    return count;
+}
+
+static void insert_row(int r, int start)
+{
+    int n = rows();
+    memmove(vmem + cell(r + 1, 0), vmem + cell(r, 0), (size_t)(n - 1 - r) * 40);
+    memset(vmem + cell(r, 0), 0, 40);
+    for (int i = n - 1; i > r; i--)
+        set_start(i, is_start(i - 1));
+    set_start(r, start);
+    redraw_rows(r, n - 1);
+}
+
+/* Moving below the bottom: the top logical line scrolls away (all of it). */
+static void scroll_if_needed(void)
+{
+    if (ROW >= rows()) {
+        ROW = (uint8_t)rows();
+        ROW -= (uint8_t)delete_logical_line(0);
+    }
+}
+
+static void newline(void)
+{
+    COL = (uint8_t)lmargin();
+    ROW++;
+    scroll_if_needed();
+}
+
+/* Ran past the right margin: continue the logical line on the next row if
+ * it has fewer than 3 rows, pushing other lines down to make room. */
+static void wrap(void)
+{
+    int prev = ROW, extend = prev - lline_first(prev) < 2;
+    COL = (uint8_t)lmargin();
+    ROW++;
+    if (ROW >= rows()) {
+        scroll_if_needed();
+        if (extend)
+            set_start(ROW, 0);
+    } else if (extend) {
+        if (is_start(ROW))
+            insert_row(ROW, 0);
+    } else {
+        set_start(ROW, 1);
+    }
+}
+
+static void put_char(uint8_t c)
+{
+    clamp();
+    put_cell(ROW, COL, to_internal(c));
     if (COL >= rmargin())
         wrap();
     else
         COL++;
-    e_cursor_update();
 }
 
-/* Screen offsets of every cell from the cursor to the end of its logical
- * line - so insert/delete character work across wrapped rows. */
-static int cells_to_line_end(int *cells)
+static int tab_bit(int pos)  { return vmem[TABMAP + pos / 8] & (0x80 >> (pos % 8)); }
+
+static void do_tab(void)
 {
-    int n = 0, l = lmargin(), r = rmargin(), last = logical_last(ROW);
-    for (int row = ROW; row <= last; row++)
-        for (int c = (row == ROW ? COL : l); c <= r; c++)
-            cells[n++] = row * 40 + c;
+    int first = lline_first(ROW), pos = (ROW - first) * 40 + COL;
+    do
+        pos++;
+    while (pos < 120 && !tab_bit(pos));
+    int row = first, col = pos;
+    while (col >= 40) {
+        col -= 40;
+        row++;
+        if (row >= rows()) {
+            ROW = (uint8_t)row;
+            scroll_if_needed();
+            row = ROW;
+            col = lmargin();
+            break;
+        }
+        if (is_start(row)) {
+            col = lmargin();
+            break;
+        }
+    }
+    ROW = (uint8_t)row;
+    COL = (uint8_t)col;
+}
+
+static void set_tab(int on)
+{
+    int pos = (ROW - lline_first(ROW)) * 40 + COL;
+    uint8_t bit = (uint8_t)(0x80 >> (pos % 8));
+    if (on)
+        vmem[TABMAP + pos / 8] |= bit;
+    else
+        vmem[TABMAP + pos / 8] &= (uint8_t)~bit;
+}
+
+/* Cells from the cursor to the end of its logical line, margins excluded. */
+static int cells_to_end(uint16_t *out)
+{
+    int n = 0, last = lline_last(ROW);
+    for (int r = ROW; r <= last; r++)
+        for (int c = (r == ROW ? COL : lmargin()); c <= rmargin(); c++)
+            out[n++] = cell(r, c);
     return n;
 }
 
 static void delete_char(void)
 {
-    int cells[MAX_ROWS_PER_LINE * 40];
-    int n = cells_to_line_end(cells);
-    if (n == 0)
-        return;
-    for (int i = 0; i < n - 1; i++)
-        SCR[cells[i]] = SCR[cells[i + 1]];
-    SCR[cells[n - 1]] = 0;
-    draw_rows(ROW, logical_last(ROW));
+    uint16_t cells[120];
+    int n = cells_to_end(cells);
+    for (int i = 0; i + 1 < n; i++)
+        vmem[cells[i]] = vmem[cells[i + 1]];
+    if (n)
+        vmem[cells[n - 1]] = 0;
+    redraw_rows(ROW, lline_last(ROW));
 }
 
 static void insert_char(void)
 {
-    int cells[MAX_ROWS_PER_LINE * 40];
-    int n = cells_to_line_end(cells);
-    if (n == 0)
-        return;
+    uint16_t cells[120];
+    int n = cells_to_end(cells);
+    int first = lline_first(ROW), last = lline_last(ROW);
+    if (n && vmem[cells[n - 1]] && last - first < 2) {   /* extend the logical line */
+        if (last + 1 >= rows()) {
+            int gone = delete_logical_line(0);
+            ROW -= (uint8_t)gone;
+            last -= gone;
+            insert_row(rows() - 1, 0);
+        } else {
+            insert_row(last + 1, 0);
+        }
+        n = cells_to_end(cells);
+    }
     for (int i = n - 1; i > 0; i--)
-        SCR[cells[i]] = SCR[cells[i - 1]];
-    SCR[cells[0]] = 0;
-    draw_rows(ROW, logical_last(ROW));
+        vmem[cells[i]] = vmem[cells[i - 1]];
+    if (n)
+        vmem[cells[0]] = 0;
+    redraw_rows(ROW, lline_last(ROW));
 }
 
-static void delete_line(void)                 /* the whole logical line goes */
+static void wait_ssflag(void)
 {
-    int first = logical_first(ROW), count = logical_last(ROW) - first + 1;
-    memmove(SCR + first * 40, SCR + (first + count) * 40, (24 - first - count) * 40);
-    memset(SCR + (24 - count) * 40, 0, count * 40);
-    memmove(line_start + first, line_start + first + count, 24 - first - count);
-    memset(line_start + 24 - count, 1, count);
-    line_start[first] = 1;
-    ROW = (uint8_t)first;
-    COL = (uint8_t)lmargin();
-    e_redraw_all();
+    while (vmem[SSFLAG] && vmem[BRKKEY])
+        kbd_idle();
+    vmem[SSFLAG] = 0;
 }
 
-static void insert_line(void)                 /* a blank line above this one */
+/* One character through the editor, cursor already off. */
+static void edit_put(uint8_t c)
 {
-    memmove(SCR + (ROW + 1) * 40, SCR + ROW * 40, (23 - ROW) * 40);
-    memset(SCR + ROW * 40, 0, 40);
-    memmove(line_start + ROW + 1, line_start + ROW, 23 - ROW);
-    line_start[ROW] = 1;
-    if (ROW < 23)
-        line_start[ROW + 1] = 1;
-    e_redraw_all();
-}
-
-void e_putc(uint8_t c)
-{
-    if (esc_pending) {              /* ESC: show the next code, don't do it */
-        esc_pending = 0;
-        e_putglyph(c);
+    if (c == A_EOL) {
+        newline();
         return;
     }
-    clamp_cursor();
-    int l = lmargin(), r = rmargin();
-
+    if (c == 0x7D && !vmem[ESCFLG] && !vmem[DSPFLG]) {
+        clear_screen();
+        return;
+    }
+    wait_ssflag();
+    if (vmem[ESCFLG] || vmem[DSPFLG]) {
+        vmem[ESCFLG] = 0;
+        put_char(c);
+        return;
+    }
     switch (c) {
-    case A_ESC:       esc_pending = 1; return;
-    case A_EOL:       newline(); break;
-    case A_CLEAR:     clear_screen(); break;
-    case A_UP:        ROW = ROW ? ROW - 1 : 23; break;      /* cursor wraps */
-    case A_DOWN:      ROW = ROW < 23 ? ROW + 1 : 0; break;
-    case A_LEFT:      COL = COL > l ? COL - 1 : r; break;
-    case A_RIGHT:     COL = COL < r ? COL + 1 : l; break;
-    case A_BACKSPACE:
-        if (COL > l) {
+    case 0x1B: vmem[ESCFLG] = 1; break;
+    case 0x1C: ROW = ROW ? ROW - 1 : (uint8_t)(rows() - 1); break;
+    case 0x1D: ROW = ROW + 1 < rows() ? ROW + 1 : 0; break;
+    case 0x1E: COL = COL > lmargin() ? COL - 1 : (uint8_t)rmargin(); break;
+    case 0x1F: COL = COL < rmargin() ? COL + 1 : (uint8_t)lmargin(); break;
+    case 0x7E:                              /* backspace */
+        if (COL > lmargin()) {
             COL--;
-        } else if (ROW > 0 && !line_start[ROW]) {   /* back into the row above */
+        } else if (ROW > 0 && !is_start(ROW)) {
             ROW--;
-            COL = (uint8_t)r;
+            COL = (uint8_t)rmargin();
         } else {
             break;
         }
-        SCR[ROW * 40 + COL] = 0;
-        draw_cell(ROW, COL);
+        put_cell(ROW, COL, 0);
         break;
-    case A_TAB: {
-        int t = ((COL - l) / 8 + 1) * 8 + l;
-        if (t > r)
-            wrap();
-        else
-            COL = (uint8_t)t;
+    case 0x7F: do_tab(); break;
+    case 0x9C:                              /* delete line */
+        ROW = (uint8_t)lline_first(ROW);
+        delete_logical_line(ROW);
+        COL = (uint8_t)lmargin();
         break;
+    case 0x9D: insert_row(ROW, 1); break;   /* insert line */
+    case 0x9E: set_tab(0); break;
+    case 0x9F: set_tab(1); break;
+    case 0xFD: sound_bell(); break;
+    case 0xFE: delete_char(); break;
+    case 0xFF: insert_char(); break;
+    default:   put_char(c); break;
     }
-    case A_DEL_LINE:  delete_line(); break;
-    case A_INS_LINE:  insert_line(); break;
-    case A_DEL_CHAR:  delete_char(); break;
-    case A_INS_CHAR:  insert_char(); break;
-    case A_BELL:      sound_bell(); break;
-    default:          e_putglyph(c); return;
-    }
-    e_cursor_update();
 }
 
-void e_puts(const char *s)
+int e_put(uint8_t c)
 {
-    for (; *s; s++)
-        e_putc(*s == '\n' ? A_EOL : (uint8_t)*s);
+    enter();
+    edit_put(c);
+    leave();
+    return 0;
 }
 
-int e_column(void)
+/* S: output in GRAPHICS 0: no control characters except EOL and CLEAR. */
+void e_put_char_gr0(uint8_t c)
 {
-    return COL - lmargin();
-}
-
-int e_at_home(void)
-{
-    return ROW == 0 && COL == lmargin();
-}
-
-/* Like the Atari's "GET RECORD" from E:. Keys are echoed and edit the
- * screen until RETURN; then the whole logical line under the cursor - not
- * just what was typed - is returned. Trailing spaces are dropped. */
-int e_getline(uint8_t *buf, int max)
-{
-    e_cursor_update();
-    for (;;) {
-        int key = kbd_getkey();
-        if (!vmem[NOCLIK])
-            sound_click();
-        if (key != A_EOL) {
-            e_putc((uint8_t)key);
-            continue;
-        }
-        clamp_cursor();
-        int first = logical_first(ROW), last = logical_last(ROW), n = 0;
-        for (int row = first; row <= last; row++)
-            for (int c = lmargin(); c <= rmargin() && n < max; c++)
-                buf[n++] = to_atascii(SCR[row * 40 + c]);
-        while (n > 0 && buf[n - 1] == ' ')
-            n--;
-        ROW = (uint8_t)last;                /* continue below the whole line */
+    cursor_off();
+    if (c == A_EOL)
         newline();
-        e_cursor_update();
-        return n;
+    else if (c == 0x7D)
+        clear_screen();
+    else {
+        wait_ssflag();
+        put_char(c);
     }
+    cursor_on();
+}
+
+int e_get_record(uint8_t *buf, int max, int *len)
+{
+    int err;
+    enter();
+    for (;;) {
+        cursor_on();
+        uint8_t c;
+        err = k_get(&c);
+        cursor_off();
+        if (err)
+            break;
+        if (c == A_EOL) {
+            int first = lline_first(ROW), last = lline_last(ROW), n = 0;
+            for (int r = first; r <= last; r++)
+                for (int col = lmargin(); col <= rmargin() && n < max; col++)
+                    buf[n++] = to_atascii(vmem[cell(r, col)]);
+            while (n > 0 && buf[n - 1] == ' ')
+                n--;
+            *len = n;
+            ROW = (uint8_t)last;
+            newline();
+            break;
+        }
+        edit_put(c);
+        if (COL == 33 && ROW == lline_first(ROW) + 2)
+            sound_bell();                   /* 7 characters left in the line */
+    }
+    leave();
+    return err;
+}
+
+int e_get_byte(uint8_t *c)
+{
+    if (line_pos >= line_len) {
+        int n = 0, err = e_get_record(line_buf, 120, &n);
+        if (err)
+            return err;
+        line_buf[n] = A_EOL;
+        line_len = n + 1;
+        line_pos = 0;
+    }
+    *c = line_buf[line_pos++];
+    return 0;
 }

@@ -4,10 +4,11 @@
  * The BIOS loads this sector to 0x7C00 and jumps here in 16-bit real mode.
  * We:
  *   1. set up segments and a stack
- *   2. switch the VGA card to mode 13h (320x200, 256 colours) - our
- *      "ANTIC mode 2" screen: 40x24 characters of 8x8 pixels = 320x192
- *   3. ask the BIOS how much memory there is (INT 15h, AX=E801h)
- *   4. load the kernel from disk to 0x10000 (INT 13h extended read)
+ *   2. ask the BIOS how much memory there is (INT 15h, AX=E801h)
+ *   3. load the kernel from disk to 0x10000 (INT 13h extended read)
+ *   4. pick a screen: VESA 800x600 with 256 colours if the video card has
+ *      it (the Atari picture is drawn 2x with a TV-like border), otherwise
+ *      VGA mode 13h, 320x200
  *   5. enable the A20 line, load a GDT and switch to 32-bit protected mode
  *   6. jump to the kernel
  *
@@ -39,10 +40,6 @@ start:
     mov sp, 0x7C00               /* stack grows down below the boot sector */
     sti
     mov [boot_drive], dl         /* BIOS tells us which drive we booted from */
-
-    /* --- video: mode 13h ------------------------------------------- */
-    mov ax, 0x0013
-    int 0x10
 
     /* --- memory size (INT 15h E801h) -------------------------------- */
     xor ecx, ecx
@@ -84,6 +81,37 @@ load_loop:
     test di, di
     jnz load_loop
 
+    /* --- video: VESA mode 0x103 = 800x600, 256 colours --------------- */
+    mov ax, 0x4F01               /* get mode information into 0:VBEINFO_ADDR */
+    mov cx, 0x103
+    mov di, VBEINFO_ADDR
+    int 0x10
+    cmp ax, 0x004F
+    jne 4f
+    test byte ptr [VBEINFO_ADDR], 0x80        /* linear framebuffer available? */
+    jz  4f
+    cmp byte ptr [VBEINFO_ADDR + 0x19], 8     /* 8 bits per pixel? */
+    jne 4f
+    mov ax, 0x4F02               /* set mode 0x103 with linear framebuffer */
+    mov bx, 0x4103
+    int 0x10
+    cmp ax, 0x004F
+    jne 4f
+    mov eax, [VBEINFO_ADDR + 0x28]            /* physical framebuffer address */
+    mov [BOOTINFO_ADDR + 8], eax
+    mov ax, [VBEINFO_ADDR + 0x10]             /* bytes per scan line */
+    mov [BOOTINFO_ADDR + 12], ax
+    mov ax, [VBEINFO_ADDR + 0x12]             /* width */
+    mov [BOOTINFO_ADDR + 14], ax
+    mov ax, [VBEINFO_ADDR + 0x14]             /* height */
+    mov [BOOTINFO_ADDR + 16], ax
+    jmp 5f
+4:  mov ax, 0x0013               /* fallback: VGA 320x200 */
+    int 0x10
+    xor eax, eax
+    mov [BOOTINFO_ADDR + 8], eax /* fb_addr = 0 means mode 13h */
+5:
+
     /* --- A20 line: "fast A20" via system control port 0x92 ---------- */
     in  al, 0x92
     or  al, 2
@@ -99,18 +127,18 @@ load_loop:
     jmp 0x08:pm_entry            /* far jump reloads CS with a 32-bit selector */
 
 boot_error:
-    /* Mode 13h still has BIOS text output (teletype), so we can print. */
+    /* Still in the BIOS text mode, so the teletype service can print. */
     mov si, offset msg_error
-4:  lodsb
+6:  lodsb
     test al, al
-    jz  5f
+    jz  7f
     mov ah, 0x0E
-    mov bx, 0x000F
+    mov bx, 0x0007
     int 0x10
-    jmp 4b
-5:  cli
+    jmp 6b
+7:  cli
     hlt
-    jmp 5b
+    jmp 7b
 
     .code32
 pm_entry:
@@ -144,7 +172,7 @@ dap_segment: .word 0
 dap_lba:     .quad 0
 
 boot_drive:  .byte 0
-msg_error:   .asciz "\r\nBOOT ERROR"
+msg_error:   .asciz "BOOT ERROR"
 
     .org 510
     .word 0xAA55                 /* boot signature */
