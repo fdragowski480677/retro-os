@@ -1,15 +1,18 @@
 #include "video.h"
 #include "io.h"
+#include "bootinfo.h"
 
 #ifdef HOST_SIM
-extern uint8_t sim_framebuffer[SCREEN_W * SCREEN_H];
-static uint8_t *const fb = sim_framebuffer;
+#define SIM_W 800
+#define SIM_H 600
+extern uint8_t sim_framebuffer[SIM_W * SIM_H];
 #else
-static uint8_t *const fb = (uint8_t *)0xA0000;   /* mode 13h framebuffer */
+extern const struct bootinfo bootinfo;      /* linker.ld puts it at BOOTINFO_ADDR */
 #endif
 
-/* The VGA DAC: write an index to port 0x3C8, then R, G, B (6 bits each)
- * to port 0x3C9. */
+static uint8_t *fb;
+static int pitch, width, height, scale, ox, oy;
+
 static void dac_set(uint8_t index, const uint8_t rgb[3])
 {
     outb(0x3C8, index);
@@ -18,51 +21,80 @@ static void dac_set(uint8_t index, const uint8_t rgb[3])
     outb(0x3C9, rgb[2] >> 2);
 }
 
-/* Atari colour byte HHHHLLL0 -> palette entry hue*8 + lum/2. */
-static void dac_set_atari(uint8_t index, uint8_t atari_color)
-{
-    dac_set(index, atari_palette[atari_color >> 1]);
-}
-
 void video_init(void)
 {
+#ifdef HOST_SIM
+    fb = sim_framebuffer;
+    pitch = width = SIM_W;
+    height = SIM_H;
+#else
+    if (bootinfo.fb_addr) {
+        fb = (uint8_t *)bootinfo.fb_addr;
+        pitch = bootinfo.fb_pitch;
+        width = bootinfo.fb_width;
+        height = bootinfo.fb_height;
+    } else {
+        fb = (uint8_t *)0xA0000;
+        pitch = width = 320;
+        height = 200;
+    }
+#endif
+    scale = (width >= 2 * PF_W && height >= 2 * PF_H) ? 2 : 1;
+    ox = (width - PF_W * scale) / 2;
+    oy = (height - PF_H * scale) / 2;
     for (int i = 0; i < 128; i++)
-        dac_set(i, atari_palette[i]);
-    for (int i = 0; i < SCREEN_W * SCREEN_H; i++)
-        fb[i] = CR_BG;
-    video_clear_border();
+        dac_set((uint8_t)i, atari_palette[i]);
 }
 
-/* Like GTIA in ANTIC mode 2 (GRAPHICS 0): the text takes its hue from the
- * background and only its luminance from COLOR1. */
-void video_set_colors(uint8_t color1, uint8_t color2, uint8_t color4)
+void video_set_reg(uint8_t index, uint8_t atari_color)
 {
     uint32_t flags = irq_save();
-    dac_set_atari(CR_BG, color2);
-    dac_set_atari(CR_FG, (uint8_t)((color2 & 0xF0) | (color1 & 0x0E)));
-    dac_set_atari(CR_BORDER, color4);
+    dac_set(index, atari_palette[atari_color >> 1]);
     irq_restore(flags);
 }
 
-void video_clear_border(void)
+static void fill_screen_rect(int x, int y, int w, int h, uint8_t c)
 {
-    for (int i = 0; i < PF_TOP * SCREEN_W; i++)
-        fb[i] = CR_BORDER;
-    for (int i = (PF_TOP + TEXT_ROWS * 8) * SCREEN_W; i < SCREEN_W * SCREEN_H; i++)
-        fb[i] = CR_BORDER;
+    for (int r = 0; r < h; r++) {
+        uint8_t *p = fb + (y + r) * pitch + x;
+        for (int i = 0; i < w; i++)
+            p[i] = c;
+    }
 }
 
-/* Draw one character cell. Bit 7 of the code means inverse video, just
- * like on the Atari; `inverse` flips it again (used for the cursor). */
-void video_draw_char(int col, int row, uint8_t code, int inverse)
+void video_fill_border(void)
 {
-    const uint8_t *glyph = &font8x8[(code & 0x7F) * 8];
-    uint8_t *p = fb + (PF_TOP + row * 8) * SCREEN_W + col * 8;
-    uint8_t flip = ((code & 0x80) ? 0xFF : 0) ^ (inverse ? 0xFF : 0);
+    int pw = PF_W * scale, ph = PF_H * scale;
+    fill_screen_rect(0, 0, width, oy, CR_BK);
+    fill_screen_rect(0, oy + ph, width, height - oy - ph, CR_BK);
+    fill_screen_rect(0, oy, ox, ph, CR_BK);
+    fill_screen_rect(ox + pw, oy, width - ox - pw, ph, CR_BK);
+}
 
-    for (int y = 0; y < 8; y++, p += SCREEN_W) {
-        uint8_t bits = glyph[y] ^ flip;
-        for (int x = 0; x < 8; x++)
-            p[x] = (bits & (0x80 >> x)) ? CR_FG : CR_BG;
+void video_span(int x, int y, const uint8_t *px, int n)
+{
+    if (y < 0 || y >= PF_H || x < 0 || x + n > PF_W)
+        return;
+    uint8_t *row = fb + (oy + y * scale) * pitch + ox + x * scale;
+    if (scale == 1) {
+        for (int i = 0; i < n; i++)
+            row[i] = px[i];
+        return;
     }
+    for (int i = 0; i < n; i++)
+        row[2 * i] = row[2 * i + 1] = px[i];
+    uint8_t *next = row + pitch;
+    for (int i = 0; i < 2 * n; i++)
+        next[i] = row[i];
+}
+
+void video_fill(int x, int y, int w, int h, uint8_t c)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > PF_W) w = PF_W - x;
+    if (y + h > PF_H) h = PF_H - y;
+    if (w <= 0 || h <= 0)
+        return;
+    fill_screen_rect(ox + x * scale, oy + y * scale, w * scale, h * scale, c);
 }

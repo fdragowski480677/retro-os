@@ -1,106 +1,158 @@
+/* memmap.c - the Atari address space.
+ *
+ * vmem[] is the 64 KiB a 65XE program sees. Writes to ROM are ignored,
+ * the hardware area ($D000-$D7FF) is partly emulated (CONSOL keys, RANDOM,
+ * joystick, POKEY sound), and writes to colour registers, screen memory
+ * and the character set update the picture.
+ */
 #include "memmap.h"
-#include "video.h"
-#include "editor.h"
+#include "display.h"
 #include "keyboard.h"
-#include "bootinfo.h"
+#include "sound.h"
+#include "lib.h"
+#include "arch.h"
 
 uint8_t vmem[65536];
-static volatile uint8_t colors_dirty;
+extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
 
-void memmap_init(void)
+static volatile uint8_t colors_dirty;
+static uint32_t rng = 0x2545F491;
+
+uint8_t atari_random(void)
 {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return (uint8_t)(rng >> 11);
+}
+
+void memmap_cold(void)
+{
+    memset(vmem, 0, sizeof vmem);
+    memcpy(vmem + FONT_ROM, font8x8, sizeof font8x8);
+    vmem[0x02E4] = 0xA0;                    /* RAMSIZ: 40 KiB RAM below BASIC */
+    pokew_raw(MEMLO, 0x0700);
+    rng ^= timer_ticks() * 2654435761u;
+    memmap_warm();
+}
+
+void memmap_warm(void)
+{
+    static const uint8_t colors[9] = { 0x00, 0x00, 0x00, 0x00,
+                                       0x28, 0xCA, 0x94, 0x46, 0x00 };
+    memcpy(vmem + PCOLR0, colors, sizeof colors);
+    vmem[RAMTOP] = vmem[0x02E4];
     vmem[LMARGN] = 2;
     vmem[RMARGN] = 39;
-    vmem[SAVMSC] = SCREEN_ADDR & 0xFF;
-    vmem[SAVMSC + 1] = SCREEN_ADDR >> 8;
-    vmem[SHFLOK] = 64;
-    vmem[COLOR0] = 0x28;
-    vmem[COLOR1] = 0xCA;    /* light text ...         */
-    vmem[COLOR2] = 0x94;    /* ... on the famous blue */
-    vmem[COLOR3] = 0x46;
-    vmem[COLOR4] = 0x00;    /* black border           */
-}
-
-/* In attract mode the Atari XORs every colour with a changing value and
- * darkens it (DRKMSK = $F6) so a forgotten computer doesn't burn the TV. */
-void memmap_apply_colors(void)
-{
-    uint8_t c1 = vmem[COLOR1], c2 = vmem[COLOR2], c4 = vmem[COLOR4];
-    if (vmem[ATRACT] & 0x80) {
-        uint8_t x = vmem[RTCLOK + 1];
-        c1 = (c1 ^ x) & 0xF6;
-        c2 = (c2 ^ x) & 0xF6;
-        c4 = (c4 ^ x) & 0xF6;
+    vmem[SHFLOK] = 0x40;                    /* the Atari powers up in caps */
+    vmem[INVFLG] = 0;
+    vmem[CRSINH] = 0;
+    vmem[NOCLIK] = 0;
+    vmem[HELPFG] = 0;
+    vmem[CHBAS] = FONT_ROM >> 8;
+    vmem[CHACT] = 2;
+    vmem[SDMCTL] = 0x22;
+    vmem[CH] = 0xFF;
+    vmem[BRKKEY] = 0x80;
+    vmem[SSFLAG] = 0;
+    vmem[DSPFLG] = 0;
+    vmem[ESCFLG] = 0;
+    vmem[ATRACT] = 0;
+    vmem[DRKMSK] = 0xFE;
+    vmem[COLRSH] = 0;
+    pokew_raw(APPMHI, 0);
+    for (int i = 0; i < 15; i++)
+        vmem[TABMAP + i] = 0x01;            /* tab stops at 7, 15, 23, ... */
+    for (int i = 0; i < 8; i++)
+        vmem[PADDL0 + i] = 228;
+    for (int i = 0; i < 4; i++) {
+        vmem[STICK0 + i] = 15;
+        vmem[PTRIG0 + i] = 1;
+        vmem[STRIG0 + i] = 1;
     }
-    video_set_colors(c1, c2, c4);
+    sound_reset();
 }
 
-uint8_t peek(uint32_t addr)
+static uint8_t hardware_read(uint16_t a)
 {
-    return vmem[addr & 0xFFFF];
+    switch (a) {
+    case CONSOL: return (uint8_t)kbd_consol();
+    case RANDOM: return atari_random();
+    case KBCODE: return kbd_last_code();
+    case SKSTAT: return kbd_key_down() ? 0xFB : 0xFF;
+    case TRIG0:  return kbd_trigger() ? 0 : 1;
+    case PAL:    return 0x01;               /* a PAL machine, like the Polish 65XE */
+    case PORTA:  return (uint8_t)(0xF0 | kbd_stick());
+    case PORTB:  return 0xFD;               /* OS ROM on, BASIC on */
+    case VCOUNT: return (uint8_t)((timer_ticks() % 20) * 156 / 20);
+    default:     return 0xFF;
+    }
 }
 
-void poke(uint32_t addr, uint8_t value)
+uint8_t peek(uint16_t a)
 {
-    addr &= 0xFFFF;
-    vmem[addr] = value;
+    if (a >= 0xD000 && a < 0xD800)
+        return hardware_read(a);
+    return vmem[a];
+}
 
-    if ((addr >= COLOR0 && addr <= COLOR4) || addr == ATRACT)
-        memmap_apply_colors();
-    else if (addr >= SCREEN_ADDR && addr < SCREEN_ADDR + SCREEN_SIZE)
-        e_redraw_cell((int)(addr - SCREEN_ADDR));
-    else if (addr == CRSINH || addr == ROWCRS || addr == COLCRS)
-        e_cursor_update();
-    else if (addr == SHFLOK)
+void poke(uint16_t a, uint8_t v)
+{
+    if (a >= 0xA000 && a < 0xD000)          /* BASIC ROM and OS ROM */
+        return;
+    if (a >= 0xD800)                        /* OS ROM, including the font */
+        return;
+    if (a >= 0xD000) {
+        if (a >= AUDF1 && a <= AUDCTL)
+            sound_poke(a - AUDF1, v);
+        return;
+    }
+    vmem[a] = v;
+    if (a >= PCOLR0 && a <= COLOR4)
+        display_colors();
+    else if (a == CHBAS || a == CHACT || a == SDMCTL)
+        display_config();
+    else if (a == SHFLOK)
         kbd_update_leds();
+    else if (a == ATRACT && !(v & 0x80)) {
+        vmem[COLRSH] = 0;
+        vmem[DRKMSK] = 0xFE;
+        display_colors();
+    }
+    display_write(a);
 }
 
-/* Runs 50 times a second (from the timer interrupt). Keep it short and
- * don't touch hardware here - just update memory and set flags. */
+/* The vertical blank: 50 times a second on a PAL Atari. Runs in the timer
+ * interrupt, so it only touches memory and flags. */
 void memmap_vbi(void)
 {
-    if (++vmem[RTCLOK + 2] != 0)
-        return;
-    if (++vmem[RTCLOK + 1] == 0)        /* every 256 jiffies (~5 s) ... */
-        ++vmem[RTCLOK];
-    if (!(vmem[ATRACT] & 0x80) && (++vmem[ATRACT] & 0x80))
-        vmem[ATRACT] = 0xFE;            /* ... ~11 minutes idle: attract mode */
-    if (vmem[ATRACT] & 0x80)
+    if (++vmem[RTCLOK + 2] == 0) {
+        if (++vmem[RTCLOK + 1] == 0)
+            ++vmem[RTCLOK];
+        /* ATRACT counts every ~5 s; at 128 (about 11 minutes without a
+         * key) the colours start cycling so the TV picture doesn't burn in */
+        if (!(vmem[ATRACT] & 0x80) && (++vmem[ATRACT] & 0x80))
+            vmem[ATRACT] = 0xFE;
+        if (vmem[ATRACT] & 0x80) {
+            vmem[COLRSH] = vmem[RTCLOK + 1];
+            vmem[DRKMSK] = 0xF6;
+            colors_dirty = 1;
+        }
+    }
+    if (!(vmem[ATRACT] & 0x80) && vmem[DRKMSK] != 0xFE) {
+        vmem[COLRSH] = 0;                   /* a key was pressed: normal colours */
+        vmem[DRKMSK] = 0xFE;
         colors_dirty = 1;
+    }
+    vmem[STICK0] = (uint8_t)kbd_stick();
+    vmem[STRIG0] = kbd_trigger() ? 0 : 1;
 }
 
-void memmap_idle(void)
+void memmap_service(void)
 {
     if (colors_dirty) {
         colors_dirty = 0;
-        memmap_apply_colors();
+        display_colors();
     }
+    display_service();
 }
-
-void memmap_key_pressed(void)
-{
-    int was_attract = vmem[ATRACT] & 0x80;
-    vmem[ATRACT] = 0;
-    if (was_attract)
-        memmap_apply_colors();
-}
-
-#ifdef HOST_SIM
-uint32_t mem_free_bytes(void)
-{
-    return 128u * 1024 * 1024 - 0x30000;
-}
-#else
-extern char __kernel_end[];             /* from linker.ld */
-extern const struct bootinfo bootinfo;  /* linker.ld puts it at BOOTINFO_ADDR */
-
-uint32_t mem_free_bytes(void)
-{
-    uint64_t total = 1024ull * 1024
-                   + (uint64_t)bootinfo.ext_kb_1m_16m * 1024
-                   + (uint64_t)bootinfo.ext_64k_16m * 65536;
-    uint64_t used = (uint32_t)__kernel_end;
-    uint64_t free = total > used ? total - used : 0;
-    return free > 0x7FFFFFFF ? 0x7FFFFFFF : (uint32_t)free;
-}
-#endif
