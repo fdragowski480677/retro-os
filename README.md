@@ -1,234 +1,231 @@
 # RETRO OS
 
-An educational operating system for 32-bit x86 PCs that looks and feels like
-the **Atari XL/XE** computers that filled Polish homes in the late 80s and
-90s: the blue screen, `READY`, a full-screen editor where you move the cursor
-anywhere and press RETURN on any line, `POKE 710,0` turning the screen black,
-`SOUND 0,121,10,8` playing middle C.
+An operating system for ordinary 32-bit PCs that behaves like an
+**Atari 65XE**, the computer half of Poland had on the desk in the late 80s
+and 90s. Switch it on and you get the blue screen, `READY`, and Atari BASIC
+built in. The full-screen editor, the GRAPHICS modes, `POKE 710,0`, `SOUND`,
+the RAM cassette and the Self Test all behave like the original.
 
-It boots on a real PC or in QEMU, and is written in C plus a little
-assembly (about 2,600 lines including the tools and simulator, plus a font file).
+It is written in C plus a little assembly and boots on a real PC (legacy
+BIOS) or in QEMU. No Atari ROM code is used: the OS and BASIC are a new
+implementation of their *behaviour*.
 
-![boot screen](docs/boot.png)
-![a few commands](docs/demo.png)
-![colour registers](docs/colors.png)
-
----
-
-## Design
-
-RETRO OS runs in 32-bit protected mode with flat memory. The BIOS is used
-only by the 512-byte boot sector; after that the kernel programs the
-hardware itself (interrupt controller, timer, keyboard controller, VGA) and
-imitates the *behaviour* of the Atari OS on top of it.
+![READY](docs/boot.png)
+![a BASIC session](docs/demo.png)
+![GRAPHICS 7](docs/graphics.png)
+![Self Test](docs/selftest.png)
 
 ---
 
 ## Quick start
 
 Everything builds with the stock Linux toolchain (gcc, binutils, make,
-python3). No cross compiler and no nasm are needed: the assembly is GNU `as`
-in Intel syntax.
+python3). No cross compiler and no nasm are needed.
 
 ```sh
-make            # -> build/os.img (bootable 1 MiB disk image)
+make            # -> build/os.img, a bootable 1 MiB disk image
 make run        # boot it in QEMU
-make run-sound  # ... with PC-speaker sound (key click, SOUND)
-make test       # 23 automatic tests in the host simulator
-make shots      # render screenshots into build/ without QEMU
+make run-sound  # ... with sound (key click, SOUND, POKEY registers)
+make test       # 55 floating-point checks + 51 BASIC session tests
+make shots      # screenshots of demo sessions, no QEMU needed
 ```
 
-QEMU is not installed yet on this machine:
+QEMU is not installed on this machine yet:
 
 ```sh
 sudo apt update && sudo apt install qemu-system-x86
 ```
 
-On Windows, you can instead install QEMU for Windows and boot the same image:
-`qemu-system-i386 -drive format=raw,file=\\wsl.localhost\<distro>\home\<you>\retro-os\build\os.img`
-
-On a real PC: write `build/os.img` to a USB stick (`dd`) and boot it in
-legacy BIOS/CSM mode.
+To run it on a real PC, write `build/os.img` to a USB stick with `dd` and
+boot in legacy BIOS (CSM) mode.
 
 ---
 
-## Using it
+## It behaves like a 65XE
+
+**Power on.** The blue screen with a black border appears, an empty line,
+then `READY`. `? FRE(0)` answers **37902**, the number every 800XL/65XE
+owner remembers, because BASIC's tables sit in memory exactly where Atari
+BASIC puts them. The screen is at 40000 and the display list at 39968.
+
+**Atari BASIC (revision C behaviour).**
+- Every statement: `PRINT ? INPUT LET IF..THEN FOR..NEXT..STEP GOTO GOSUB
+  RETURN ON..GOTO/GOSUB POP TRAP END STOP CONT RUN NEW CLR LIST ENTER LOAD
+  SAVE CSAVE CLOAD DIM COM REM DATA READ RESTORE POKE DEG RAD GRAPHICS
+  COLOR PLOT DRAWTO POSITION LOCATE SETCOLOR SOUND OPEN CLOSE GET PUT
+  STATUS XIO NOTE POINT LPRINT BYE DOS`.
+- Functions: `ABS ADR ASC ATN CHR$ CLOG COS EXP FRE INT LEN LOG PADDLE PEEK
+  PTRIG RND SGN SIN SQR STICK STR$ STRIG USR VAL`.
+- Lines are stored tokenized with Atari's own token values.
+- Abbreviations follow Atari's table order (`PR.` = PRINT, `P.` = POINT,
+  `GR.` = GRAPHICS), and LIST shows them in full with Atari spacing.
+- Keywords must be in capitals. The computer starts in CAPS mode.
+- A numbered line with a syntax error is kept as `10 ERROR-   ...` so you can
+  fix it; running it gives `ERROR-   17`.
+- Messages are the original ones: `ERROR-   11 AT LINE 20`,
+  `STOPPED AT LINE 30`, and no `READY` after an error.
+- Strings work the Atari way: `DIM A$(20)` first, substrings `A$(2,4)`,
+  joining with `A$(LEN(A$)+1)=B$`.
+- Typing mistakes create variables that stay until `NEW`, a real Atari BASIC
+  quirk.
+
+**Numbers.** The 6-byte BCD floating point format of the Atari math pack,
+with the same chopping arithmetic and the same printed form: `? 1/3` shows
+`0.3333333333`, `? 10/3` shows `3.33333333`, `? 0.001` shows `1.0E-03`.
+
+**Screen editor.**
+- Move the cursor anywhere and press RETURN on any line.
+- A line can be up to 3 rows (120 characters) and the bell sounds near the
+  end.
+- When a line grows, the lines below are pushed down. Scrolling removes the
+  whole top logical line.
+- Tab stops every 8 columns (Shift+Tab sets one, Ctrl+Tab clears one), and
+  inverse video with the Atari key.
+
+**GRAPHICS 0-15** with the real resolutions, colour rules, 4-line text
+window (+16 removes it, +32 keeps the screen), `PLOT`/`DRAWTO`, the Atari
+fill (`XIO 18`) and `PRINT #6` in the big text modes. Screen memory and the
+display list are allocated below RAMTOP like the OS does, so `POKE 106`
+tricks and `FRE(0)` per mode work. Redefined character sets work: copy
+the ROM font from 57344, change it, `POKE 756`.
+
+**Devices.**
+- `E:` screen editor, `S:` screen, `K:` keyboard.
+- `C:` is a cassette recorder that records into RAM. `CSAVE` and `CLOAD` work
+  with the beep-and-press-a-key prompts, until you power off the PC.
+- `P:` has no printer attached, so `LPRINT` gives `ERROR-   138` after the
+  timeout.
+- `D:` gives `ERROR-   130`, as on a 65XE with no DOS booted. `DOS` and `BYE`
+  open the Self Test.
+
+**Self Test.** SELECT chooses a test, START runs it, RESET returns to BASIC
+with your program still there.
 
 ### Keys
 
-| PC key | Atari meaning |
+| PC | Atari |
 |---|---|
-| arrows | move the cursor anywhere (it wraps around the edges) |
-| Enter | RETURN: run the line **under the cursor** (go back up, edit an old command, press Enter) |
-| Backspace | delete left |
-| Delete / Insert | delete / insert a character (shifts the whole logical line) |
-| Shift+Delete / Shift+Insert | delete / insert a whole line |
-| Home | CLEAR screen |
-| Caps Lock | CAPS on/off. The Atari starts in caps, and so does RETRO OS |
-| F1 | the Atari "inverse" key: typed characters appear in inverse video |
-| Ctrl+A ... Ctrl+Z, Ctrl+, Ctrl+. Ctrl+; | ATASCII graphics characters (box lines, ♥ ♦ ♠ ♣ ...) |
-| Esc | the next control key is *shown* instead of done (e.g. Esc then ↑ prints an arrow) |
+| arrows | cursor keys (Ctrl+- = + *), and joystick 0 for `STICK(0)` |
+| Right Ctrl or Left Alt | joystick fire button (`STRIG(0)`) |
+| Enter, Backspace, Tab, Esc | RETURN, DELETE BACK S, TAB, ESC |
+| Home | CLEAR |
+| Insert / Shift+Insert | insert character / insert line |
+| Delete / Shift+Delete | delete character / delete line |
+| Caps Lock | CAPS (switches caps on/off, as on the XL/XE) |
+| ` or F1 | the Atari key (inverse video) |
+| F2 F3 F4 | START SELECT OPTION (`PEEK(53279)`) |
+| F5 / Shift+F5 | RESET (program kept) / switch off and on |
+| F6 | HELP |
+| F7 or Pause | BREAK |
+| Ctrl+letter, Ctrl+, . ; | graphics characters, as on the Atari |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | stop/start output / bell / end of file |
 
-A logical line can span up to 3 screen rows (120 characters), like on the Atari.
+Keys are mapped by the character they type, so Shift+2 gives `@` even though
+the Atari has `@` on Shift+8. `PEEK(764)` returns real Atari key codes.
 
-### Commands
+### Handy addresses (as on the real 65XE)
 
-Abbreviations work the Atari way: `?` = PRINT, `PR.`, `SE.`, `SO.`, `GR.`
-... (the *first* keyword in table order that starts with those letters).
-Several statements can share a line with `:`. Lowercase is accepted.
-
-| command | example |
+| address | what |
 |---|---|
-| `PRINT` / `?` | `? "HELLO";6*7, $9C40, CHR$(125)` (`,` jumps to the next 10-column stop, `;` joins) |
-| `POKE a,v` / `DPOKE a,v` | `POKE 710,0` |
-| `SETCOLOR reg,hue,lum` | `SETCOLOR 2,0,0` black background, `SE.2,12,4` green |
-| `SOUND voice,pitch,dist,vol` | `SOUND 0,121,10,8` = middle C. `END` or volume 0 stops it |
-| `GRAPHICS 0` | clear the screen (other modes: `ERROR- 146` for now) |
-| `CLS`, `REM`, `END`, `COLD` (reboot), `HELP` | |
+| 18-20 | jiffy clock, 50 per second (PAL) |
+| 77 | attract mode: after ~11 minutes without a key the colours cycle |
+| 82 / 83 | left / right margin (`POKE 82,0` for 40 columns) |
+| 84 / 85 | cursor row / column |
+| 88-89 | screen memory |
+| 106 | RAMTOP, top of free memory (pages) |
+| 195 / 186-187 | last error number / line, for `TRAP` handlers |
+| 201 | PRINT comma tab width |
+| 559 | `POKE 559,0` switches the screen off (faster programs) |
+| 560-561 | display list |
+| 702 | 64 = caps, 0 = lower case |
+| 708-712 | colour registers (`SETCOLOR 0-4`) |
+| 752 | 1 = hide the cursor |
+| 755 / 756 | character mode / character set page (224 = ROM font) |
+| 764 | last key code (255 = none) |
+| 53279 | START/SELECT/OPTION |
+| 53760-53768 | POKEY sound registers |
+| 53770 | random number |
+| 57344 | the character set |
 
-Functions: `PEEK DPEEK FRE ABS ASC RAND`. Operators: `+ - * / ^ = <> < > <= >= NOT AND OR`.
-Numbers are 32-bit integers (Atari BASIC used floating point, so `7/2` gives 3 here, not 3.5).
+`X=USR(58487)` is a cold start and `X=USR(58484)` a warm start, the way
+magazine listings did it.
 
-Errors look like Atari BASIC. A syntax error repeats your line with the
-offending spot in inverse video (`ERROR-  PRNT 1`); other errors print a number: `ERROR-  11`
-(division by zero), `ERROR-  3` (value out of range), `ERROR-  146` (not implemented).
-As on the Atari, a line is fully syntax-checked *before* any of it runs.
+### What is different from a real 65XE
 
-### The Atari memory map
-
-`PEEK`/`POKE` work on a 64 KiB *virtual* Atari memory, separate from the
-kernel's real memory. The addresses below behave like on a real XL/XE, so
-tricks from *Bajtek* or *Tajemnice Atari* work:
-
-| address | name | what it does |
-|---|---|---|
-| 18-20 | RTCLOK | jiffy clock, +1 every 1/50 s (PAL) - `? PEEK(20)` |
-| 77 | ATRACT | attract mode: after ~11 min without a key the colours start cycling (saves the CRT) |
-| 82 / 83 | LMARGN / RMARGN | margins. Default 2 and 39; `POKE 82,0` uses all 40 columns |
-| 84 / 85 | ROWCRS / COLCRS | cursor position, POKE-able |
-| 88-89 | SAVMSC | address of screen memory (40000) |
-| 694 | INVFLG | 128 = inverse typing (what F1 toggles) |
-| 702 | SHFLOK | 64 = CAPS, 0 = lower case |
-| 708-712 | COLOR0-4 | colour shadow registers: 709 text luminance, 710 background, 712 border |
-| 731 | NOCLIK | 1 = no key click |
-| 752 | CRSINH | 1 = hide the cursor |
-| 40000-40959 | screen | 40×24 bytes in Atari *internal* code - `POKE 40000,33` puts an `A` top-left |
+- There is no 6502, so `USR()` cannot run machine code (it returns 0;
+  only the cold/warm start addresses work).
+- No player/missile graphics, display list interrupts or fine scrolling. The
+  display list is written to memory but changing it has no effect.
+- Sound comes from the PC speaker: one voice at a time (the loudest POKEY
+  channel), and noise is imitated by wobbling the pitch.
+- There is no disk drive or DOS, and the cassette is RAM.
+- Speed differs from a 1.77 MHz 6502.
 
 ---
 
 ## How it works
 
-### Boot, step by step (`boot/boot.S`)
-
 ```
-BIOS loads sector 0 to 0x7C00, 16-bit real mode
- ├─ int 10h  AX=0013h   VGA mode 13h: 320x200, 256 colours
- ├─ int 15h  AX=E801h   how much RAM? -> saved at 0x500 (bootinfo)
- ├─ int 13h  AH=42h     read the kernel (LBA 1..N) to 0x10000
- ├─ port 0x92           enable the A20 line
- ├─ lgdt, CR0.PE=1      protected mode, flat 4 GiB code/data segments
- └─ jmp 0x10000         kernel/entry.S: clear .bss, call kmain()
+BIOS loads sector 0 to 0x7C00 (16-bit real mode)
+ ├─ int 15h  E801h   memory size              -> bootinfo at 0x500
+ ├─ int 13h  42h     load the kernel           -> 0x10000
+ ├─ int 10h  4F02h   VESA 800x600x256 (or VGA 320x200 as fallback)
+ ├─ A20, GDT, CR0.PE  32-bit protected mode
+ └─ kernel: interrupts, timer (1000 Hz, 50 Hz "vertical blank"), keyboard,
+    then the OS cold start and BASIC
 ```
 
-Physical memory layout:
+The Atari's 64 KiB address space is an array in the kernel (`vmem`).
+Programs see RAM, the read-only BASIC and OS ROM areas and the hardware
+registers at the real addresses. The 320×192 playfield is drawn 2× on
+the 800×600 screen with the border colour around it, like a TV picture. VGA
+palette entries 128-137 act as the GTIA colour registers, so `SETCOLOR`
+recolours the screen instantly, as on the Atari.
 
-```
-0x00000  real-mode interrupt table + BIOS data
-0x00500  bootinfo (memory size from the BIOS)
-0x07C00  boot sector
-0x10000  kernel: .text .rodata .data .bss (incl. the 64 KiB virtual Atari memory)
-0x90000  kernel stack (grows down)
-0xA0000  VGA framebuffer, 320x200 bytes, one byte per pixel
-```
-
-### Screen: ANTIC mode 2 on a VGA card
-
-40 columns × 24 rows of 8×8 characters = 320×192 pixels, which fits the VGA's
-320×200 with a 4-pixel border top and bottom. Text is drawn with pixel
-values 128-130, and the VGA palette (DAC) entries 128-130 play the part of
-the Atari's colour registers. So `POKE 710,x` recolours the whole screen
-with three port writes and no redraw, the same way GTIA works. Palette
-entries 0-127 already hold the full 128-colour Atari palette for future
-graphics modes.
-
-### Source tour - what each file teaches
-
-| file | concept |
+| file | what it is |
 |---|---|
-| `boot/boot.S` | the boot process, BIOS services, real → protected mode, the GDT |
-| `kernel/entry.S`, `kernel/linker.ld` | how C gets started without an OS: stack, .bss, linker scripts |
-| `kernel/idt.c`, `kernel/isr.S` | interrupts and exceptions, the IDT, remapping the 8259 PIC |
-| `kernel/timer.c` | the 8254 PIT: 1000 Hz ticks and a 50 Hz "vertical blank" |
-| `kernel/keyboard.c` | PS/2 scan codes → ATASCII, modifier keys, keyboard LEDs |
-| `kernel/video.c` | VGA mode 13h, the DAC palette, drawing a bitmap font |
-| `kernel/editor.c` | the Atari screen editor: cursor, logical lines, control codes |
-| `kernel/shell.c` | a recursive-descent parser: the seed of a BASIC interpreter |
-| `kernel/memmap.c` | the virtual Atari memory map, attract mode |
-| `kernel/sound.c` | PC speaker via PIT channel 2, POKEY pitch → Hz |
-| `font/atascii.txt` | the font as editable ASCII art. Draw your own; `make` converts it |
-| `tools/mkpalette.py` | how the 16 hues × 8 luminances Atari palette is built |
-| `host/sim.c` | testing kernel code on the host: fake framebuffer, scripted keys |
+| `boot/boot.S` | boot sector: BIOS calls, VESA mode, protected mode |
+| `kernel/atari.h`, `memmap.c` | the 65XE memory map, ROM, hardware registers, VBI |
+| `kernel/display.c` | ANTIC/GTIA: GRAPHICS 0-15, colours, character sets |
+| `kernel/editor.c` | E:, the screen editor |
+| `kernel/screen.c` | S:, PLOT/DRAWTO/fill/LOCATE |
+| `kernel/keyboard.c` | PC keys -> Atari key codes, K: |
+| `kernel/cio.c` | IOCBs and devices E: S: K: P: C: |
+| `kernel/sound.c` | POKEY registers on the PC speaker |
+| `kernel/fp.c` | the BCD floating point package |
+| `kernel/bparse.c` `blist.c` `bexpr.c` `bexec.c` `bmem.c` | Atari BASIC |
+| `kernel/selftest.c` | the Self Test |
+| `kernel/idt.c` `isr.S` `timer.c` `kjmp.S` | interrupts, timer, RESET handling |
+| `font/atascii.txt` | the character set as editable ASCII art |
+| `host/sim.c`, `host/test.sh` | run and test everything on Linux, without QEMU |
 
 ### Testing without QEMU
 
-The screen editor, shell, font and palette code don't touch hardware
-directly, so they also compile as a normal Linux program (`host/sim.c`
-supplies a fake framebuffer, fake VGA ports and a scripted keyboard):
-
 ```sh
-build/sim 'SETCOLOR 2,0,0{RET}? 2+2{RET}' shot.png   # -> shot.png + shot.txt
+build/sim '10 ? "HI"{RET}RUN{RET}' shot.png     # -> shot.png + shot.txt
 build/sim @host/demo.txt shot.png
 ```
 
-`host/test.sh` uses the text dump to check results. Add a line there for
-every new command.
+The simulator types a script of keys (`{RET}`, `{BREAK}`, `{RESET}`,
+`{START}`, `{WAIT 50}`, ...) into the real OS and BASIC code. `host/test.sh`
+checks the text on the screen afterwards.
 
-### Debugging with gdb
+### Debugging
 
 ```sh
 make debug                        # QEMU starts paused, waiting for gdb
 gdb build/kernel.elf -ex 'target remote :1234' -ex 'break kmain' -ex continue
 ```
 
-A CPU exception paints the screen red and shows the exception name and EIP.
-Look up the address with `addr2line -e build/kernel.elf 0x<EIP>`.
-
 ---
-
-## Roadmap: suggested next milestones
-
-Each milestone teaches one new OS topic:
-
-1. **Atari BASIC programs**: variables, `10 PRINT "HI"`, `LIST`, `RUN`,
-   `GOTO`, `FOR/NEXT`, `IF`. Needs a memory allocator (`kmalloc`), which is
-   your first heap.
-2. **Editor polish**: BREAK key (Pause), the warning bell near 120 characters,
-   F2-F4 as START/SELECT/OPTION (CONSOL at 53279).
-3. **Graphics modes**: `GRAPHICS 3/5/7/8` with `PLOT`, `DRAWTO`, `COLOR`,
-   `POSITION`, `LOCATE`, and the 4-line text window at the bottom. Covers
-   framebuffer graphics and line drawing.
-4. **A disk**: ATA PIO driver, then read real **Atari `.ATR` disk images**
-   with the DOS 2 file system (VTOC at sector 360, directory 361-368).
-   `DIR`, `LOAD "D:GAME.BAS"`, and a `DOS` command with the DOS 2.5 menu.
-5. **CIO, the Atari device layer**: IOCB channels #0-#7 and devices `E: K: S: D: P:`.
-   `OPEN #1,4,0,"D:FILE"` is a driver interface, the Atari version of Unix's VFS.
-6. **Real sound**: a Sound Blaster 16 driver (`-device sb16` in QEMU) with a
-   4-voice POKEY-style mixer, so `SOUND` gets all 4 voices and distortion.
-7. **User programs**: ring 3, paging, system calls, loading programs from disk.
-
-## Further reading
-
-- OSDev wiki: <https://wiki.osdev.org> - *Bare Bones*, *Interrupts*, *8259 PIC*, *PIT*, *PS/2 Keyboard*, *VGA Hardware*
-- *Mapping the Atari* (Ian Chadwick): every memory location of the Atari OS - <https://www.atariarchives.org/mapping/>
-- *De Re Atari*: how ANTIC, GTIA and POKEY work - <https://www.atariarchives.org/dere/>
-- Atariki, the Polish Atari wiki: <https://atariki.krap.pl>
-- Altirra Hardware Reference Manual (Avery Lee): the most precise Atari hardware description
 
 ## Credits
 
-- Letters, digits and punctuation in `font/atascii.txt` come from
-  [font8x8](https://github.com/dhepper/font8x8) by Daniel Hepper (public
-  domain). The ATASCII graphics characters were drawn for this project.
-- No Atari ROM code or data is used. The palette is an approximation
-  generated by `tools/mkpalette.py`. Atari is a trademark of its owners; this
-  is an unaffiliated hobby project.
+- The character set in `font/atascii.txt` is the AltirraOS font by Avery
+  Lee, used under its permissive licence; the notice is kept in the file.
+  `tools/rom2font.py` can use the font from your own Atari ROM dump instead.
+- The AltirraOS and Altirra BASIC sources (same permissive licence) were a
+  reference for exact behaviour: message texts, token values, number
+  formatting, editor rules. The code here is a new implementation in C.
+- Atari, 65XE and the Atari logo are trademarks of their owners. This is
+  an unaffiliated hobby project.

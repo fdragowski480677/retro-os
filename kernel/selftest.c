@@ -41,8 +41,8 @@ static void bar(int row, int inverse)
 
 static void screen(const char *title)
 {
+    vmem[CRSINH] = 1;                       /* no cursor in the Self Test */
     e_open();
-    vmem[CRSINH] = 1;
     poke(COLOR2, 0x02);
     poke(COLOR1, 0x0C);
     poke(COLOR4, 0x92);

@@ -991,6 +991,16 @@ static void show_syntax_error(const uint8_t *text, int len, int at)
 
 static int ready;
 
+/* A typed line must always fit: if memory is full (e.g. after a runaway
+ * GOSUB), the GOSUB/FOR entries are dropped first. */
+static void make_room(int n)
+{
+    if ((uint32_t)bptr(BMEMTOP) + (unsigned)n > peekw(MEMTOP) && bptr(BMEMTOP) > bptr(RUNSTK)) {
+        set_bptr(BMEMTOP, bptr(RUNSTK));
+        pokew_raw(APPMHI, bptr(BMEMTOP));
+    }
+}
+
 static void __attribute__((noreturn)) main_loop(int print_ready_first)
 {
     ready = print_ready_first;
@@ -1023,6 +1033,7 @@ static void __attribute__((noreturn)) main_loop(int print_ready_first)
             }
             continue;
         }
+        make_room(toklen);
         if (num != DIRECT_LINE) {
             if (toklen == 3)
                 line_delete(num);
