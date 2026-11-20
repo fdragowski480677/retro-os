@@ -6,7 +6,7 @@
 #   make debug      QEMU waits for gdb on :1234 (see README)
 #   make sim        build the host simulator (no QEMU needed)
 #   make shots      render screenshots of a few demo sessions into build/
-#   make test       type test commands into the simulator and check the output
+#   make test       floating point tests + BASIC session tests in the simulator
 #   make clean
 
 CC      := gcc
@@ -24,17 +24,16 @@ CFLAGS := -m32 -std=gnu11 -O2 -g -Wall -Wextra \
 ASFLAGS := -m32 -Iboot -Ikernel -MMD -MP
 
 KERNEL_C   := $(wildcard kernel/*.c)
-KERNEL_S   := kernel/entry.S kernel/isr.S
+KERNEL_S   := kernel/entry.S kernel/isr.S kernel/kjmp.S
 GEN_C      := $(BUILD)/gen/font.c $(BUILD)/gen/palette.c
 KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
               $(patsubst kernel/%.c,$(BUILD)/kernel/%.o,$(KERNEL_C)) \
               $(patsubst $(BUILD)/gen/%.c,$(BUILD)/kernel/gen_%.o,$(GEN_C))
 
-# Kernel sources that also run in the host simulator (no hardware access).
-SIM_SRC := host/sim.c kernel/video.c kernel/editor.c kernel/shell.c \
-           kernel/memmap.c kernel/sound.c kernel/lib.c $(GEN_C)
+# The simulator runs everything except the code that talks to real hardware.
+SIM_SRC := host/sim.c $(filter-out kernel/kmain.c kernel/idt.c kernel/timer.c,$(KERNEL_C)) $(GEN_C)
 
-.PHONY: all run run-sound debug sim shots test clean
+.PHONY: all run run-sound debug sim shots test fptest clean
 all: $(BUILD)/os.img
 
 # ---- generated sources ----------------------------------------------------
@@ -47,6 +46,9 @@ $(BUILD)/gen/palette.c: tools/mkpalette.py
 	$(PYTHON) tools/mkpalette.py $@
 
 # ---- kernel ---------------------------------------------------------------
+# fp.c is the only file allowed to use the FPU (for SIN, LOG, ...).
+$(BUILD)/kernel/fp.o: CFLAGS := $(filter-out -mgeneral-regs-only,$(CFLAGS)) -mfpmath=387 -mno-sse
+
 $(BUILD)/kernel/%.o: kernel/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -89,19 +91,27 @@ run-sound: $(BUILD)/os.img
 debug: $(BUILD)/os.img
 	$(QEMU) -drive format=raw,file=$< -s -S
 
-# ---- host simulator --------------------------------------------------------
-$(BUILD)/sim: $(SIM_SRC) $(wildcard kernel/*.h)
+# ---- host tools -----------------------------------------------------------
+$(BUILD)/sim: $(SIM_SRC) $(wildcard kernel/*.h) host/sim.c
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -DHOST_SIM -Iboot -Ikernel -o $@ $(SIM_SRC)
 
+$(BUILD)/fptest: host/fptest.c kernel/fp.c kernel/fp.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -Ikernel -o $@ host/fptest.c kernel/fp.c
+
 sim: $(BUILD)/sim
+
+fptest: $(BUILD)/fptest
+	$(BUILD)/fptest
 
 shots: $(BUILD)/sim
 	$(BUILD)/sim '' $(BUILD)/shot-boot.png
 	$(BUILD)/sim @host/demo.txt $(BUILD)/shot-demo.png
-	$(BUILD)/sim @host/colors.txt $(BUILD)/shot-colors.png
+	$(BUILD)/sim @host/graphics.txt $(BUILD)/shot-graphics.png
 
-test: $(BUILD)/sim
+test: $(BUILD)/sim $(BUILD)/fptest
+	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim
 
 clean:

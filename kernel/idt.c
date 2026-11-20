@@ -6,7 +6,8 @@
 #include "idt.h"
 #include "io.h"
 #include "lib.h"
-#include "memmap.h"
+#include "atari.h"
+#include "display.h"
 #include "editor.h"
 
 struct idt_entry {
@@ -80,6 +81,12 @@ static const char *const exception_names[32] = {
 };
 
 /* A CPU exception in the kernel is fatal: paint the screen red and stop. */
+static void say(const char *t)
+{
+    for (; *t; t++)
+        e_put(*t == '\n' ? A_EOL : (uint8_t)*t);
+}
+
 static void __attribute__((noreturn)) panic(struct regs *r)
 {
     char buf[12];
@@ -87,16 +94,16 @@ static void __attribute__((noreturn)) panic(struct regs *r)
     vmem[COLOR2] = 0x34;
     vmem[COLOR4] = 0x34;
     vmem[CRSINH] = 1;
-    memmap_apply_colors();
-    e_puts("\n\nSYSTEM ERROR ");
-    e_puts(fmt_int(buf, (int32_t)r->int_no));
-    e_puts(": ");
-    e_puts(exception_names[r->int_no & 31]);
-    e_puts("\nEIP=$");
-    e_puts(fmt_hex(buf, r->eip, 8));
-    e_puts(" ERR=$");
-    e_puts(fmt_hex(buf, r->err_code, 4));
-    e_puts("\n\nSYSTEM HALTED - PRESS RESET\n");
+    display_colors();
+    say("\n\nSYSTEM ERROR ");
+    say(fmt_int(buf, (int32_t)r->int_no));
+    say(": ");
+    say(exception_names[r->int_no & 31]);
+    say("\nEIP=$");
+    say(fmt_hex(buf, r->eip, 8));
+    say(" ERR=$");
+    say(fmt_hex(buf, r->err_code, 4));
+    say("\n\nSYSTEM HALTED - PRESS RESET\n");
     for (;;)
         __asm__ volatile ("cli; hlt");
 }

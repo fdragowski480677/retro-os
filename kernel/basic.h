@@ -107,10 +107,13 @@ extern int deg_mode;
 fp_t eval_num(void);
 unsigned eval_int(void);                  /* 0..65535, else E_VALUE */
 bstr_t eval_str(void);
+int  eval_any(fp_t *num, bstr_t *str);    /* 1 if the item was a string */
 int  token_starts_string(void);           /* next operand is a string expression */
 uint16_t eval_numvar_addr(int *is_array);  /* address of a numeric variable/element */
-void str_target(int *var, uint16_t *pos, uint16_t *maxlen);
-void str_assign(int var, unsigned start, const bstr_t *s, int has_sub, unsigned sub_end);
+void expr_reset_temps(void);
+void expect(int token);
+fp_t fp_load(uint16_t addr);
+void fp_store(uint16_t addr, const fp_t *v);
 
 /* ---- bexec.c ---- */
 void basic_throw(int err) __attribute__((noreturn));

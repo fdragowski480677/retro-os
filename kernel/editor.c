@@ -20,6 +20,10 @@ static int swapped;                     /* using the text window's variables */
 static int cursor_drawn[2];             /* [0] main screen, [1] text window */
 static uint8_t line_buf[128];           /* for e_get_byte */
 static int line_len, line_pos;
+/* BUFSTR: where the current input started. While the cursor stays on that
+ * logical line, RETURN reads from there - so INPUT doesn't read its own
+ * "?" prompt. */
+static int input_row = -1, input_col;
 
 static uint8_t to_internal(uint8_t c)
 {
@@ -204,6 +208,10 @@ static void clear_screen(void)
 static void delete_rows(int first, int count)
 {
     int n = rows();
+    if (input_row >= first + count)
+        input_row -= count;
+    else if (input_row >= first)
+        input_row = -1;
     memmove(vmem + cell(first, 0), vmem + cell(first + count, 0), (size_t)(n - first - count) * 40);
     memset(vmem + cell(n - count, 0), 0, (size_t)count * 40);
     logmap_shift_up(first, count);
@@ -221,6 +229,8 @@ static int delete_logical_line(int r)
 static void insert_row(int r, int start)
 {
     int n = rows();
+    if (input_row >= r && ++input_row >= n)
+        input_row = -1;
     memmove(vmem + cell(r + 1, 0), vmem + cell(r, 0), (size_t)(n - 1 - r) * 40);
     memset(vmem + cell(r, 0), 0, 40);
     for (int i = n - 1; i > r; i--)
@@ -440,6 +450,9 @@ int e_get_record(uint8_t *buf, int max, int *len)
 {
     int err;
     enter();
+    clamp();
+    input_row = ROW;
+    input_col = COL;
     for (;;) {
         cursor_on();
         uint8_t c;
@@ -449,8 +462,13 @@ int e_get_record(uint8_t *buf, int max, int *len)
             break;
         if (c == A_EOL) {
             int first = lline_first(ROW), last = lline_last(ROW), n = 0;
-            for (int r = first; r <= last; r++)
-                for (int col = lmargin(); col <= rmargin() && n < max; col++)
+            int from_row = first, from_col = lmargin();
+            if (input_row >= 0 && lline_first(input_row) == first) {
+                from_row = input_row;
+                from_col = input_col;
+            }
+            for (int r = from_row; r <= last; r++)
+                for (int col = r == from_row ? from_col : lmargin(); col <= rmargin() && n < max; col++)
                     buf[n++] = to_atascii(vmem[cell(r, col)]);
             while (n > 0 && buf[n - 1] == ' ')
                 n--;
