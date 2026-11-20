@@ -445,7 +445,7 @@ static double to_double(const fp_t *a)
 {
     unpacked u;
     unpack(a, &u);
-    double v = (double)u.m * pow10i(2 * u.exp - 8);
+    double v = (double)(int64_t)u.m * pow10i(2 * u.exp - 8);
     return u.neg ? -v : v;
 }
 
@@ -474,8 +474,8 @@ static int from_double(fp_t *r, double v)
         double top = pow10i(nd), scaled = v * pow10i(nd - 1 - lead);
         if (scaled >= top)             { lead++; continue; }
         if (scaled < top / 10)         { lead--; continue; }
-        uint64_t m = (uint64_t)(scaled + 0.5);
-        if ((double)m >= top) {             /* rounded up to the next power of ten */
+        uint64_t m = (uint64_t)(int64_t)(scaled + 0.5);
+        if ((double)(int64_t)m >= top) {             /* rounded up to the next power of ten */
             lead++;
             nd = ((lead % 2) + 2) % 2 == 0 ? 9 : 10;
             m = 1;

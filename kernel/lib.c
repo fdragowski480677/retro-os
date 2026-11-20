@@ -68,6 +68,14 @@ int strncmp(const char *a, const char *b, size_t n)
     }
     return 0;
 }
+
+char *strchr(const char *s, int c)
+{
+    for (; *s; s++)
+        if (*s == (char)c)
+            return (char *)s;
+    return c ? 0 : (char *)s;
+}
 #endif
 
 char *fmt_int(char *buf, int32_t value)

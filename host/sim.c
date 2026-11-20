@@ -1,34 +1,44 @@
 /*
- * sim.c - run the kernel's screen editor and shell on your PC, without
- * QEMU, and save what the screen looks like as a PNG.
+ * sim.c - run RETRO OS (the OS layer and Atari BASIC) as a Linux program
+ * and save what the screen shows, without QEMU.
  *
- * The real kernel sources (video.c, editor.c, shell.c, memmap.c, ...) are
- * compiled unchanged with -DHOST_SIM; this file provides the few things
- * they need from the hardware: a framebuffer, the VGA DAC ports (so the
- * screenshot has the real colours), a fake clock, and a keyboard that
- * "types" a script.
+ * The kernel sources are compiled unchanged with -DHOST_SIM; this file
+ * supplies the hardware: an 800x600 framebuffer, the VGA palette ports (so
+ * screenshots have the real colours), a clock, and a keyboard that types
+ * a script. Next to every .png a .txt with the text screen is written.
  *
- *   build/sim 'SETCOLOR 2,0,0{RET}? 2+2{RET}' shot.png
+ *   build/sim '? FRE(0){RET}' shot.png
  *   build/sim @script.txt shot.png
  *
- * Script tokens: {RET} {UP} {DOWN} {LEFT} {RIGHT} {CLR} {BS} {TAB} {ESC}
- * {DEL} {INS} {DELLINE} {INSLINE} {INV} (toggle inverse) {SNAP} (extra
- * screenshot: shot-1.png, shot-2.png, ...). A newline also means RETURN.
- * Next to every .png a .txt with the screen contents is written.
+ * Script: characters are typed as Atari keys (a newline = RETURN), plus
+ *   {RET} {UP} {DOWN} {LEFT} {RIGHT} {CLR} {BS} {DEL} {INS} {DELLINE}
+ *   {INSLINE} {TAB} {ESC} {INV} {CAPS} {CTRL-x}       keys
+ *   {BREAK} {RESET} {COLD} {START} {SELECT} {OPTION} {HELP}
+ *   {WAIT n}   let n frames (1/50 s) pass, e.g. while a program runs
+ *   {SNAP}     extra screenshot: shot-1.png, shot-2.png, ...
  */
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
 #include "arch.h"
-#include "editor.h"
+#include "atari.h"
+#include "basic.h"
+#include "cio.h"
+#include "display.h"
 #include "keyboard.h"
 #include "memmap.h"
-#include "shell.h"
 #include "video.h"
 
-uint8_t sim_framebuffer[SCREEN_W * SCREEN_H];
+#define W 800
+#define H 600
+uint8_t sim_framebuffer[W * H];
+
+void sim_kbd_init(void);
+void sim_set_consol(int bits);
+void sim_request_reset(int how);
 
 /* ---- fake hardware ------------------------------------------------------ */
 
@@ -56,18 +66,19 @@ uint8_t inb(uint16_t port)
 }
 
 static uint32_t fake_ms;
+static unsigned long statements;
+
 uint32_t timer_ticks(void) { return fake_ms; }
-void timer_init(void) {}
-void kbd_init(void) {}
 void kbd_update_leds(void) {}
 
-void system_reboot(void)
+static void frame(void)                     /* one vertical blank */
 {
-    printf("sim: COLD (reboot) requested\n");
-    exit(0);
+    fake_ms += 20;
+    memmap_vbi();
+    memmap_service();
 }
 
-/* ---- PNG writer (uncompressed "stored" deflate, no zlib needed) -------- */
+/* ---- screenshots ---------------------------------------------------------- */
 
 static uint32_t crc_table[256];
 
@@ -105,29 +116,27 @@ static void write_chunk(FILE *f, const char *type, const uint8_t *data, uint32_t
     fwrite(hdr, 1, 4, f);
 }
 
-static void write_png(const char *path, int scale)
+static void write_png(const char *path)
 {
-    const int w = SCREEN_W * scale, h = SCREEN_H * scale;
-    const size_t row = 1 + (size_t)w * 3, raw_len = row * h;
+    const size_t row = 1 + (size_t)W * 3, raw_len = row * H;
     uint8_t *raw = malloc(raw_len);
-    for (int y = 0; y < h; y++) {
+    for (int y = 0; y < H; y++) {
         uint8_t *r = raw + y * row;
-        *r++ = 0;                                   /* filter: none */
-        for (int x = 0; x < w; x++) {
-            const uint8_t *c = dac[sim_framebuffer[(y / scale) * SCREEN_W + x / scale]];
+        *r++ = 0;
+        for (int x = 0; x < W; x++) {
+            const uint8_t *c = dac[sim_framebuffer[y * W + x]];
             for (int i = 0; i < 3; i++)
-                *r++ = (uint8_t)(c[i] << 2 | c[i] >> 4);   /* 6-bit -> 8-bit */
+                *r++ = (uint8_t)(c[i] << 2 | c[i] >> 4);
         }
     }
-
-    size_t blocks = (raw_len + 65534) / 65535;
-    size_t z_len = 2 + raw_len + blocks * 5 + 4;
+    size_t blocks = (raw_len + 65534) / 65535, z_len = 2 + raw_len + blocks * 5 + 4;
     uint8_t *z = malloc(z_len), *q = z;
-    *q++ = 0x78; *q++ = 0x01;                       /* zlib header */
-    uint32_t a = 1, b = 0;                          /* adler32 */
+    *q++ = 0x78;
+    *q++ = 0x01;
+    uint32_t a = 1, b = 0;
     for (size_t off = 0; off < raw_len; off += 65535) {
         uint16_t n = (uint16_t)(raw_len - off < 65535 ? raw_len - off : 65535);
-        *q++ = off + n >= raw_len;                  /* BFINAL, BTYPE=00 */
+        *q++ = off + n >= raw_len;
         *q++ = n & 0xFF; *q++ = n >> 8;
         *q++ = ~n & 0xFF; *q++ = (~n >> 8) & 0xFF;
         memcpy(q, raw + off, n);
@@ -138,12 +147,10 @@ static void write_png(const char *path, int scale)
         }
     }
     put_be32(q, b << 16 | a);
-
     uint8_t ihdr[13];
-    put_be32(ihdr, w);
-    put_be32(ihdr + 4, h);
+    put_be32(ihdr, W);
+    put_be32(ihdr + 4, H);
     ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
-
     FILE *f = fopen(path, "wb");
     if (!f) {
         perror(path);
@@ -156,17 +163,9 @@ static void write_png(const char *path, int scale)
     fclose(f);
     free(raw);
     free(z);
-    printf("sim: wrote %s\n", path);
 }
 
-/* ---- scripted keyboard -------------------------------------------------- */
-
-static const char *script;
-static char out_base[512];
-static int snap_count;
-
-/* The screen as plain text (inverse video dropped, graphics shown as '?'),
- * handy for automated tests - see host/test.sh. */
+/* The text screen as plain ASCII (inverse video dropped, graphics '?'). */
 static void write_text(const char *path)
 {
     FILE *f = fopen(path, "w");
@@ -174,13 +173,17 @@ static void write_text(const char *path)
         perror(path);
         exit(1);
     }
-    for (int r = 0; r < 24; r++) {
+    uint16_t base = peekw(display_split() ? (vmem[SWPFLG] ? SAVMSC : TXTMSC) : SAVMSC);
+    int rows = display_mode() == 0 ? 24 : display_split() ? 4 : 0;
+    if (!rows)
+        fprintf(f, "(GRAPHICS %d, no text window)\n", display_mode());
+    for (int r = 0; r < rows; r++) {
         char line[41];
         int n = 0;
         for (int c = 0; c < 40; c++) {
-            uint8_t code = vmem[SCREEN_ADDR + r * 40 + c] & 0x7F;   /* internal code */
-            int a = code < 64 ? code + 32 : code < 96 ? code - 64 : code;
-            line[c] = (a >= 32 && a < 123 && a != 96) ? (char)a : '?';
+            uint8_t code = vmem[(uint16_t)(base + r * 40 + c)] & 0x7F;
+            int ch = code < 64 ? code + 32 : code < 96 ? code - 64 : code;
+            line[c] = (ch >= 32 && ch < 123 && ch != 96) ? (char)ch : '?';
             if (line[c] != ' ')
                 n = c + 1;
         }
@@ -190,9 +193,13 @@ static void write_text(const char *path)
     fclose(f);
 }
 
+static char out_base[512];
+static int snap_count;
+
 static void snapshot(void)
 {
     char path[600];
+    memmap_service();
     if (snap_count == 0)
         snprintf(path, sizeof path, "%s", out_base);
     else
@@ -202,50 +209,129 @@ static void snapshot(void)
     snprintf(path + n, sizeof path - n, ".txt");
     write_text(path);
     snprintf(path + n, sizeof path - n, ".png");
-    write_png(path, 2);
+    write_png(path);
+    printf("sim: wrote %s\n", path);
 }
 
-static const struct { const char *name; int key; } tokens[] = {
-    { "RET", A_EOL }, { "UP", A_UP }, { "DOWN", A_DOWN }, { "LEFT", A_LEFT },
-    { "RIGHT", A_RIGHT }, { "CLR", A_CLEAR }, { "BS", A_BACKSPACE },
-    { "TAB", A_TAB }, { "ESC", A_ESC }, { "DEL", A_DEL_CHAR },
-    { "INS", A_INS_CHAR }, { "DELLINE", A_DEL_LINE }, { "INSLINE", A_INS_LINE },
-    { "INV", -2 }, { "SNAP", -3 },
+/* ---- the scripted keyboard ---------------------------------------------- */
+
+static const char *script;
+static int wait_frames, consol_frames;
+
+static const struct { const char *name; int code; } keys[] = {
+    { "RET", 12 }, { "UP", 14 | 0x80 }, { "DOWN", 15 | 0x80 },
+    { "LEFT", 6 | 0x80 }, { "RIGHT", 7 | 0x80 }, { "CLR", 54 | 0x40 },
+    { "BS", 52 }, { "DEL", 52 | 0x80 }, { "INS", 55 | 0x80 },
+    { "DELLINE", 52 | 0x40 }, { "INSLINE", 55 | 0x40 }, { "TAB", 44 },
+    { "ESC", 28 }, { "INV", 39 }, { "CAPS", 60 },
 };
 
-int kbd_getkey(void)
+static void finish(void)
 {
-    for (;;) {
-        fake_ms += 20;
-        memmap_vbi();
-        if (!*script) {                 /* script done: final screenshot */
-            snapshot();
-            exit(0);
-        }
-        int key = (uint8_t)*script++;
-        if (key == '\n') {
-            key = A_EOL;
-        } else if (key == '{') {
-            const char *end = strchr(script, '}');
-            key = -1;
-            for (size_t i = 0; end && i < sizeof tokens / sizeof tokens[0]; i++)
-                if ((size_t)(end - script) == strlen(tokens[i].name)
-                    && !strncmp(script, tokens[i].name, end - script))
-                    key = tokens[i].key;
-            if (key == -1) {
-                fprintf(stderr, "sim: unknown token near '{%.10s'\n", script);
-                exit(1);
-            }
-            script = end + 1;
-            if (key == -2) { vmem[INVFLG] ^= 0x80; continue; }
-            if (key == -3) { snapshot(); continue; }
-            return key;
-        } else if (key < A_ESC || (key >= 32 && key < A_CLEAR)) {
-            key |= vmem[INVFLG] & 0x80; /* same rule as keyboard.c */
-        }
-        memmap_key_pressed();
-        return key;
+    snapshot();
+    exit(0);
+}
+
+/* Handle the next script item. Returns 1 if a key was typed. */
+static int next_event(void)
+{
+    if (!*script)
+        finish();
+    int c = (uint8_t)*script++;
+    if (c == '\n') {
+        kbd_press(12);
+        return 1;
     }
+    if (c != '{') {
+        int code = kbd_code_for_char((uint8_t)c);
+        if (code >= 0)
+            kbd_press(code);
+        return 1;
+    }
+    const char *end = strchr(script, '}');
+    if (!end) {
+        fprintf(stderr, "sim: missing } in script\n");
+        exit(1);
+    }
+    char tok[32];
+    size_t n = (size_t)(end - script) < sizeof tok - 1 ? (size_t)(end - script) : sizeof tok - 1;
+    memcpy(tok, script, n);
+    tok[n] = 0;
+    script = end + 1;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
+        if (!strcmp(tok, keys[i].name)) {
+            kbd_press(keys[i].code);
+            return 1;
+        }
+    if (!strncmp(tok, "CTRL-", 5) && tok[5]) {
+        int code = kbd_code_for_char((uint8_t)(tok[5] | 0x20));
+        if (code < 0)
+            code = kbd_code_for_char((uint8_t)tok[5]);
+        kbd_press((code & 0x3F) | 0x80);
+        return 1;
+    }
+    if (!strncmp(tok, "WAIT ", 5)) { wait_frames = atoi(tok + 5); return 0; }
+    if (!strcmp(tok, "SNAP"))   { snapshot(); return 0; }
+    if (!strcmp(tok, "BREAK"))  { vmem[BRKKEY] = 0; return 0; }
+    if (!strcmp(tok, "RESET"))  os_reset(1);
+    if (!strcmp(tok, "COLD"))   os_reset(2);
+    if (!strcmp(tok, "HELP"))   { vmem[HELPFG] = 17; return 0; }
+    if (!strcmp(tok, "START"))  { sim_set_consol(1); consol_frames = 2; return 0; }
+    if (!strcmp(tok, "SELECT")) { sim_set_consol(2); consol_frames = 2; return 0; }
+    if (!strcmp(tok, "OPTION")) { sim_set_consol(4); consol_frames = 2; return 0; }
+    fprintf(stderr, "sim: unknown token {%s}\n", tok);
+    exit(1);
+}
+
+static int timers_running(void)
+{
+    if (consol_frames && --consol_frames == 0)
+        sim_set_consol(0);
+    if (wait_frames > 0) {
+        wait_frames--;
+        return 1;
+    }
+    return consol_frames > 0;
+}
+
+/* The OS is waiting (for a key, a console button, a delay...). */
+void kbd_idle(void)
+{
+    frame();
+    if (timers_running())
+        return;
+    next_event();
+}
+
+void delay_ms(uint32_t ms)
+{
+    for (; ms >= 20; ms -= 20)
+        frame();
+}
+
+static jmp_buf restart;
+
+void os_reset(int how)
+{
+    longjmp(restart, how == 1 ? 1 : 2);
+}
+
+/* Called before every BASIC statement: time passes (about 1000
+ * statements a second, roughly a real 65XE), and keys typed "during" a
+ * program arrive as on the real machine. */
+void os_check_reset(void)
+{
+    if (++statements % 20)
+        return;
+    frame();
+    if (statements > 20000000UL) {
+        fprintf(stderr, "sim: program still running after 20 million statements\n");
+        finish();
+    }
+    if (timers_running())
+        return;
+    if (vmem[CH] == 0xFF && vmem[BRKKEY] && *script)
+        next_event();                       /* at the end of the script, let it run */
 }
 
 static char *read_file(const char *path)
@@ -279,10 +365,16 @@ int main(int argc, char **argv)
     if (n > 4 && !strcmp(out_base + n - 4, ".png"))
         out_base[n - 4] = 0;
 
-    /* same start-up order as kmain() */
-    memmap_init();
+    sim_kbd_init();
     video_init();
-    memmap_apply_colors();
-    e_init();
-    shell_run();
+    int how = setjmp(restart);              /* like kmain(): power on / RESET */
+    if (how == 1)
+        memmap_warm();
+    else
+        memmap_cold();
+    cio_reset();
+    if (how == 1)
+        basic_warm();
+    else
+        basic_cold();
 }
