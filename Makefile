@@ -33,7 +33,7 @@ KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
 # The simulator runs everything except the code that talks to real hardware.
 SIM_SRC := host/sim.c $(filter-out kernel/kmain.c kernel/idt.c kernel/timer.c,$(KERNEL_C)) $(GEN_C)
 
-.PHONY: all run run-sound debug sim shots test fptest clean
+.PHONY: all run run-sound debug sim sim-asan shots test fptest clean
 all: $(BUILD)/os.img
 
 # ---- generated sources ----------------------------------------------------
@@ -96,11 +96,20 @@ $(BUILD)/sim: $(SIM_SRC) $(wildcard kernel/*.h) host/sim.c
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -DHOST_SIM -Iboot -Ikernel -o $@ $(SIM_SRC)
 
+# the simulator with AddressSanitizer + UBSan: catches memory bugs in the
+# OS and BASIC code (make sim-asan && sh host/test.sh build/sim-asan)
+$(BUILD)/sim-asan: $(SIM_SRC) $(wildcard kernel/*.h) host/sim.c
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -DHOST_SIM -Iboot -Ikernel -o $@ $(SIM_SRC)
+
 $(BUILD)/fptest: host/fptest.c kernel/fp.c kernel/fp.h
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -Ikernel -o $@ host/fptest.c kernel/fp.c
 
 sim: $(BUILD)/sim
+
+sim-asan: $(BUILD)/sim-asan
 
 fptest: $(BUILD)/fptest
 	$(BUILD)/fptest

@@ -461,13 +461,16 @@ int e_get_record(uint8_t *buf, int max, int *len)
         if (err)
             break;
         if (c == A_EOL) {
+            /* Read from where the input began - even if typing ran past
+             * 120 characters into a new logical line, as on the Atari. */
             int first = lline_first(ROW), last = lline_last(ROW), n = 0;
-            int from_row = first, from_col = lmargin();
-            if (input_row >= 0 && lline_first(input_row) == first) {
+            int from_row = first, from_col = lmargin(), end = last;
+            if (input_row >= 0) {
                 from_row = input_row;
                 from_col = input_col;
+                end = lline_last(input_row);
             }
-            for (int r = from_row; r <= last; r++)
+            for (int r = from_row; r <= end; r++)
                 for (int col = r == from_row ? from_col : lmargin(); col <= rmargin() && n < max; col++)
                     buf[n++] = to_atascii(vmem[cell(r, col)]);
             while (n > 0 && buf[n - 1] == ' ')
@@ -477,6 +480,8 @@ int e_get_record(uint8_t *buf, int max, int *len)
             newline();
             break;
         }
+        if (c == 0x1C || c == 0x1D)
+            input_row = -1;                 /* up/down: forget where input began */
         edit_put(c);
         if (COL == 33 && ROW == lline_first(ROW) + 2)
             sound_bell();                   /* 7 characters left in the line */
