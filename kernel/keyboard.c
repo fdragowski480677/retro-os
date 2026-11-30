@@ -1,6 +1,7 @@
 /* keyboard.c - PS/2 keyboard -> Atari key codes, and the K: device. */
 #include "keyboard.h"
 #include "atari.h"
+#include "machine.h"
 #include "arch.h"
 #include "io.h"
 #include "memmap.h"
@@ -88,8 +89,25 @@ int kbd_stick(void)
     return 15 & ~stick_bits;
 }
 
+const uint8_t *kbd_keydef(void)
+{
+    return keydef;
+}
+
+void kbd_break(void)
+{
+    if (machine_active)
+        machine_break();
+    else
+        vmem[BRKKEY] = 0;
+}
+
 void kbd_press(int code)
 {
+    if (machine_active) {                   /* the 6502 OS handles it */
+        machine_key(code);
+        return;
+    }
     if ((code & 0x3F) == 31 && (code & KEY_CTRL) && !(code & KEY_SHIFT)) {
         vmem[SSFLAG] ^= 0xFF;               /* Ctrl+1: stop/start the screen */
         return;
@@ -122,6 +140,8 @@ int k_get(uint8_t *out)
                 vmem[BRKKEY] = 0x80;
                 return 128;
             }
+            if (machine_active)
+                return K_WOULD_BLOCK;
             kbd_idle();
         }
         uint8_t code = vmem[CH];
@@ -264,7 +284,7 @@ static void keyboard_irq(struct regs *r)
     }
     if (sc == 0xE1) {                       /* Pause key: BREAK */
         pause_skip = 5;
-        vmem[BRKKEY] = 0;
+        kbd_break();
         return;
     }
     if (sc == 0xE0) {
@@ -291,10 +311,14 @@ static void keyboard_irq(struct regs *r)
         int shift = lshift || rshift, ctrl = lctrl || rctrl;
         if (sc == 0x3F)
             reset_request = shift ? 2 : 1;                  /* F5 */
-        else if (sc == 0x40)
-            vmem[HELPFG] = (uint8_t)(K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0));
-        else if (sc == 0x41)
-            vmem[BRKKEY] = 0;                               /* F7 = BREAK */
+        else if (sc == 0x40) {
+            int code = K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0);
+            if (machine_active)
+                machine_key(code);                          /* XL: HELP is a key */
+            else
+                vmem[HELPFG] = (uint8_t)code;
+        } else if (sc == 0x41)
+            kbd_break();                                    /* F7 = BREAK */
         else {
             int code = translate(sc, shift, ctrl);
             if (code >= 0)
@@ -314,8 +338,17 @@ void kbd_init(void)
     kbd_update_leds();
 }
 
+int kbd_shift(void)
+{
+    return lshift || rshift;
+}
+
 void kbd_idle(void)
 {
+    if (machine_active) {
+        machine_idle();
+        return;
+    }
     cpu_sti_hlt();
     memmap_service();
     if (reset_request)
@@ -323,6 +356,7 @@ void kbd_idle(void)
 }
 #else
 /* host simulator: input comes from host/sim.c */
+int kbd_shift(void) { return 0; }
 void sim_kbd_init(void) { build_tables(); }
 void sim_set_consol(int bits) { consol_keys = bits; }
 void sim_set_stick(int bits, int trig) { stick_bits = bits; fire = trig; }

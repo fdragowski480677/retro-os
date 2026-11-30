@@ -1,0 +1,1364 @@
+/* xos.c - the OS ROM of the 6502 machine.
+ *
+ * The ROM at $C000-$FFFF is built at run time: the character set at
+ * $E000 (and a copy at $CC00), the keyboard table at $FEFE, the device
+ * handler tables at $E400, the jump vectors at $E450, the math pack entry
+ * points at $D800 and the NMI/RESET/IRQ vectors. Behind them sit small
+ * 6502 stubs; the real work is done here in C, reached through trap
+ * opcodes ($02 nn).
+ *
+ * OS variables, calling conventions and the order of events (vertical
+ * blank stages, IRQ dispatch, CIO, SIO, booting, warm start) follow the
+ * XL/XE OS, so programs written for the documented interfaces run - and
+ * so do DOSes booted from a disk image, whose own D: handler is called by
+ * CIO like any other. */
+#include "xos.h"
+#include "antic.h"
+#include "atari.h"
+#include "cio.h"
+#include "cpu6502.h"
+#include "editor.h"
+#include "fp.h"
+#include "keyboard.h"
+#include "lib.h"
+#include "machine.h"
+#include "memmap.h"
+#include "pack.h"
+
+uint8_t xos_rom[0x4000];
+extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
+
+/* ---- OS variables not already in atari.h --------------------------------- */
+#define CASINI  0x02
+#define BOOTQ   0x09
+#define DOSINI  0x0C
+#define POKMSK  0x10
+#define RTCLOK  0x12
+#define ICHIDZ  0x20
+#define ICDNOZ  0x21
+#define ICCOMZ  0x22
+#define ICSTAZ  0x23
+#define ICBALZ  0x24
+#define ICPTLZ  0x26
+#define ICBLLZ  0x28
+#define ICAX1Z  0x2A
+#define ICAX2Z  0x2B
+#define ICAX3Z  0x2C
+#define ICIDNO  0x2E
+#define CIOCHR  0x2F
+#define CRITIC  0x42
+#define ATRACT  0x4D
+#define DRKMSK  0x4E
+#define COLRSH  0x4F
+#define PALNTS  0x62
+#define KEYDEF  0x79
+#define FR0     0xD4
+#define FR1     0xE0
+#define CIX     0xF2
+#define INBUFF  0xF3
+#define FLPTR   0xFC
+#define VDSLST  0x0200
+#define VPRCED  0x0202
+#define VINTER  0x0204
+#define VBREAK  0x0206
+#define VKEYBD  0x0208
+#define VSERIN  0x020A
+#define VSEROR  0x020C
+#define VSEOC   0x020E
+#define VTIMR1  0x0210
+#define VTIMR2  0x0212
+#define VTIMR4  0x0214
+#define VIMIRQ  0x0216
+#define CDTMV1  0x0218
+#define VVBLKI  0x0222
+#define VVBLKD  0x0224
+#define CDTMA1  0x0226
+#define CDTMA2  0x0228
+#define CDTMF3  0x022A
+#define SRTIMR  0x022B
+#define CDTMF4  0x022C
+#define CDTMF5  0x022E
+#define SDMCTL  0x022F
+#define SDLSTL  0x0230
+#define SSKCTL  0x0232
+#define BRKKY   0x0236
+#define DFLAGS  0x0240
+#define DBSECT  0x0241
+#define BOOTAD  0x0242
+#define COLDST  0x0244
+#define GPRIOR  0x026F
+#define PADDL0  0x0270
+#define STICK0  0x0278
+#define PTRIG0  0x027C
+#define STRIG0  0x0284
+#define DSCTLN  0x02D5
+#define KRPDEL  0x02D9
+#define KEYREP  0x02DA
+#define HELPFG  0x02DC
+#define RUNAD   0x02E0
+#define INITAD  0x02E2
+#define RAMSIZ  0x02E4
+#define MEMLO   0x02E7
+#define DVSTAT  0x02EA
+#define CRSINH  0x02F0
+#define CH1     0x02F2
+#define CHACT   0x02F3
+#define CHBAS   0x02F4
+#define CH      0x02FC
+#define SSFLAG  0x02FF
+#define DDEVIC  0x0300
+#define DUNIT   0x0301
+#define DCOMND  0x0302
+#define DSTATS  0x0303
+#define DBUFLO  0x0304
+#define DTIMLO  0x0306
+#define DBYTLO  0x0308
+#define DAUX1   0x030A
+#define DAUX2   0x030B
+#define HATABS  0x031A
+#define PUPBT1  0x033D
+#define IOCB    0x0340
+#define BASICF  0x03F8
+#define GINTLK  0x03FA
+#define PCOLR0  0x02C0
+
+/* ---- traps --------------------------------------------------------------- */
+enum {
+    T_COLD = 1, T_WARM, T_EXIT, T_BOOT, T_LOAD,
+    T_VBI1 = 0x10, T_VBI2, T_VBI3,
+    T_IRQ = 0x18, T_KEYB, T_BRKKEY,
+    T_CIO = 0x20, T_CIORET,
+    T_SIO = 0x28, T_DSKINV, T_SETVBV,
+    T_FP = 0x40,                    /* math pack: 0x40 + n */
+    T_DEV = 0x80                    /* device handlers: 0x80 + dev * 8 + op */
+};
+enum { OP_OPEN, OP_CLOSE, OP_GET, OP_PUT, OP_STATUS, OP_SPECIAL };
+enum { DEV_E, DEV_S, DEV_K, DEV_P, DEV_C, DEV_D, NDEV };
+static const char dev_letter[NDEV] = { 'E', 'S', 'K', 'P', 'C', 'D' };
+static const uint16_t dev_table[NDEV] = { 0xE400, 0xE410, 0xE420, 0xE430, 0xE440, 0xC100 };
+
+/* math pack entry points (the same in every Atari OS) */
+enum { FP_AFP, FP_FASC, FP_IFP, FP_FPI, FP_ZFR0, FP_ZF1, FP_FSUB, FP_FADD, FP_FMUL,
+       FP_FDIV, FP_PLYEVL, FP_FLD0R, FP_FLD0P, FP_FLD1R, FP_FLD1P, FP_FST0R, FP_FST0P,
+       FP_FMOVE, FP_EXP, FP_EXP10, FP_LOG, FP_LOG10, FP_N };
+static const uint16_t fp_entry[FP_N] = {
+    0xD800, 0xD8E6, 0xD9AA, 0xD9D2, 0xDA44, 0xDA46, 0xDA60, 0xDA66, 0xDADB,
+    0xDB28, 0xDD40, 0xDD89, 0xDD8D, 0xDD98, 0xDD9C, 0xDDA7, 0xDDAB,
+    0xDDB6, 0xDDC0, 0xDDCC, 0xDECD, 0xDED1 };
+
+/* addresses of the ROM stubs, filled in by build_rom() */
+static uint16_t a_rti, a_plarti, a_rts, a_nmi, a_irq, a_irqdisp, a_keyb, a_brkkey;
+static uint16_t a_sysvbv, a_vbi2, a_vbi3, a_xitvbv, a_ciov, a_cioret, a_siov, a_dskinv;
+static uint16_t a_setvbv, a_reset, a_warm, a_loadret, a_bootret, a_exit;
+
+/* the program being run */
+static int media;
+static const uint8_t *media_data;
+static uint32_t media_len;
+static uint16_t cart_flags_addr;            /* $BFFD when a cartridge is in */
+static int boot_phase;
+
+static uint16_t bus_w(uint16_t a)
+{
+    return (uint16_t)(bus_read(a) | bus_read((uint16_t)(a + 1)) << 8);
+}
+
+/* JSR to a 6502 routine; its RTS lands on ret (a trap stub) */
+static void call6502(uint16_t target, uint16_t ret)
+{
+    uint16_t r = (uint16_t)(ret - 1);
+    cpu_push((uint8_t)(r >> 8));
+    cpu_push((uint8_t)r);
+    cpu.pc = target;
+}
+
+static void set_y_status(uint8_t st)
+{
+    cpu.y = st;
+    cpu.p = (uint8_t)((cpu.p & ~(FLAG_N | FLAG_Z)) | (st & 0x80) | (st ? 0 : FLAG_Z));
+}
+
+static void set_carry(int on)
+{
+    cpu.p = on ? (cpu.p | FLAG_C) : (cpu.p & ~FLAG_C);
+}
+
+/* ---- building the ROM ------------------------------------------------------ */
+
+static uint16_t at;
+
+static void emit(uint8_t b)
+{
+    xos_rom[at - 0xC000] = b;
+    at++;
+}
+
+static void emit_w(uint16_t w)
+{
+    emit((uint8_t)w);
+    emit((uint8_t)(w >> 8));
+}
+
+static uint16_t stub(uint8_t trap, int rts)
+{
+    uint16_t a = at;
+    emit(0x02);
+    emit(trap);
+    if (rts)
+        emit(0x60);
+    return a;
+}
+
+static void jmp_at(uint16_t where, uint16_t target)
+{
+    at = where;
+    emit(0x4C);
+    emit_w(target);
+}
+
+static void build_rom(void)
+{
+    memset(xos_rom, 0, sizeof xos_rom);
+    memset(xos_rom + 0x1800, 0x60, 0x800);  /* math pack area: RTS */
+    memcpy(xos_rom + 0x2000, font8x8, 1024);
+    memcpy(xos_rom + 0x0C00, font8x8, 1024);
+    memcpy(xos_rom + 0x3EFE, kbd_keydef(), 192);
+
+    at = 0xC000;
+    a_rti = at;    emit(0x40);
+    a_plarti = at; emit(0x68); emit(0x40);
+    a_rts = at;    emit(0x60);
+
+    /* NMI: display list interrupt or vertical blank */
+    a_nmi = at;
+    emit(0x2C); emit_w(0xD40F);             /* BIT NMIST */
+    emit(0x10); emit(0x03);                 /* BPL vbi */
+    emit(0x6C); emit_w(VDSLST);             /* JMP (VDSLST) */
+    emit(0xD8);                             /* CLD */
+    emit(0x48); emit(0x8A); emit(0x48);     /* PHA TXA PHA */
+    emit(0x98); emit(0x48);                 /* TYA PHA */
+    emit(0x8D); emit_w(0xD40F);             /* STA NMIRES */
+    emit(0x6C); emit_w(VVBLKI);             /* JMP (VVBLKI) */
+
+    a_irq = at;
+    emit(0xD8);                             /* CLD */
+    emit(0x6C); emit_w(VIMIRQ);             /* JMP (VIMIRQ) */
+    a_irqdisp = at; emit(0x48); stub(T_IRQ, 0);         /* PHA, dispatch */
+    a_keyb = at;    stub(T_KEYB, 0);   emit(0x68); emit(0x40);
+    a_brkkey = at;  stub(T_BRKKEY, 0); emit(0x68); emit(0x40);
+    a_sysvbv = stub(T_VBI1, 0);
+    a_vbi2 = stub(T_VBI2, 0);
+    a_vbi3 = stub(T_VBI3, 0);
+    a_xitvbv = at;                          /* PLA TAY PLA TAX PLA RTI */
+    emit(0x68); emit(0xA8); emit(0x68); emit(0xAA); emit(0x68); emit(0x40);
+    a_ciov = stub(T_CIO, 1);
+    a_cioret = stub(T_CIORET, 1);
+    a_siov = stub(T_SIO, 1);
+    a_dskinv = stub(T_DSKINV, 1);
+    a_setvbv = stub(T_SETVBV, 1);
+    a_reset = stub(T_COLD, 0);
+    a_warm = stub(T_WARM, 0);
+    a_loadret = stub(T_LOAD, 0);
+    a_bootret = stub(T_BOOT, 0);
+    a_exit = stub(T_EXIT, 0);
+
+    /* device handler stubs and tables */
+    uint16_t dstub[NDEV][6];
+    for (int d = 0; d < NDEV; d++)
+        for (int op = 0; op < 6; op++)
+            dstub[d][op] = stub((uint8_t)(T_DEV + d * 8 + op), 1);
+    for (int d = 0; d < NDEV; d++) {
+        at = dev_table[d];
+        for (int op = 0; op < 6; op++)
+            emit_w((uint16_t)(dstub[d][op] - 1));
+        emit(0x4C);
+        emit_w(a_rts);                      /* JMP init */
+    }
+
+    /* math pack */
+    for (int i = 0; i < FP_N; i++) {
+        at = fp_entry[i];
+        stub((uint8_t)(T_FP + i), 1);
+    }
+
+    /* the jump vectors at $E450 */
+    static const uint16_t vec_at[] = { 0xE450, 0xE453, 0xE456, 0xE459, 0xE45C, 0xE45F,
+                                       0xE462, 0xE465, 0xE468, 0xE46B, 0xE46E, 0xE471,
+                                       0xE474, 0xE477, 0xE47A, 0xE47D };
+    const uint16_t vec_to[] = { a_rts, a_dskinv, a_ciov, a_siov, a_setvbv, a_sysvbv,
+                                a_xitvbv, a_rts, a_rts, a_rts, a_rts, a_exit,
+                                a_warm, a_reset, a_rts, a_rts };
+    for (int i = 0; i < 16; i++)
+        jmp_at(vec_at[i], vec_to[i]);
+
+    xos_rom[0x3FF7] = 2;                    /* OS revision, like XL rev. 2 */
+    at = 0xFFFA;
+    emit_w(a_nmi);
+    emit_w(a_reset);
+    emit_w(a_irq);
+}
+
+/* ---- OS initialisation ----------------------------------------------------- */
+
+static void hatabs_init(void)
+{
+    static const int order[] = { DEV_P, DEV_C, DEV_E, DEV_S, DEV_K, DEV_D };
+    int n = media == MEDIA_ATR ? 5 : 6;     /* a booted disk brings its own D: */
+    memset(vmem + HATABS, 0, 36);
+    for (int i = 0; i < n; i++) {
+        vmem[HATABS + 3 * i] = (uint8_t)dev_letter[order[i]];
+        pokew_raw((uint16_t)(HATABS + 3 * i + 1), dev_table[order[i]]);
+    }
+}
+
+static void shadows_to_hardware(void)
+{
+    uint8_t mask = vmem[DRKMSK] ? vmem[DRKMSK] : 0xFE, sh = vmem[COLRSH];
+    for (int i = 0; i < 9; i++)
+        bus_write((uint16_t)(0xD012 + i), (uint8_t)((vmem[PCOLR0 + i] ^ sh) & mask));
+    bus_write(0xD400, vmem[SDMCTL]);
+    bus_write(0xD402, vmem[SDLSTL]);
+    bus_write(0xD403, vmem[SDLSTL + 1]);
+    bus_write(0xD401, vmem[CHACT]);
+    bus_write(0xD409, vmem[CHBAS]);
+    bus_write(0xD01B, vmem[GPRIOR]);
+}
+
+static void os_init(int cold)
+{
+    if (cold) {
+        uint8_t top = 0xC0;
+        if (media == MEDIA_CAR)
+            top = machine_cart_start() >> 8;
+        vmem[RAMSIZ] = top;
+    }
+    memmap_warm();                          /* colours, margins, CHBAS, RAMTOP... */
+    vmem[WARMST] = cold ? 0 : 0xFF;
+    pokew_raw(MEMLO, 0x0700);
+    pokew_raw(VDSLST, a_rti);
+    pokew_raw(VPRCED, a_plarti);
+    pokew_raw(VINTER, a_plarti);
+    pokew_raw(VBREAK, a_plarti);
+    pokew_raw(VKEYBD, a_keyb);
+    pokew_raw(VSERIN, a_plarti);
+    pokew_raw(VSEROR, a_plarti);
+    pokew_raw(VSEOC, a_plarti);
+    pokew_raw(VTIMR1, a_plarti);
+    pokew_raw(VTIMR2, a_plarti);
+    pokew_raw(VTIMR4, a_plarti);
+    pokew_raw(VIMIRQ, a_irqdisp);
+    memset(vmem + CDTMV1, 0, 10);
+    pokew_raw(VVBLKI, 0xE45F);
+    pokew_raw(VVBLKD, 0xE462);
+    pokew_raw(BRKKY, a_brkkey);
+    pokew_raw(KEYDEF, 0xFEFE);
+    vmem[POKMSK] = 0xC0;
+    vmem[SSKCTL] = 0x03;
+    vmem[SRTIMR] = 0;
+    vmem[KRPDEL] = 40;                      /* PAL: 0.8 s before a key repeats */
+    vmem[KEYREP] = 5;
+    vmem[PALNTS] = 1;
+    vmem[DSCTLN] = 128;
+    vmem[CH1] = 0xFF;
+    vmem[CRITIC] = 0;
+    vmem[GPRIOR] = 0;
+    vmem[PUPBT1] = 0x5C;
+    vmem[PUPBT1 + 1] = 0x93;
+    vmem[PUPBT1 + 2] = 0x25;
+    vmem[BASICF] = 1;                       /* BASIC is off */
+    vmem[GINTLK] = media == MEDIA_CAR;
+    if (cold) {
+        pokew_raw(DOSVEC, a_exit);
+        pokew_raw(DOSINI, a_rts);
+        pokew_raw(CASINI, a_rts);
+        vmem[BOOTQ] = 0;
+        vmem[COLDST] = 0;
+    }
+    hatabs_init();
+    for (int i = 0; i < 8; i++)
+        vmem[IOCB + 16 * i] = 0xFF;
+    cio_reset();                            /* E: on IOCB #0, GRAPHICS 0 */
+    vmem[IOCB + 0] = 6;                     /* HATABS offset of E: */
+    vmem[IOCB + 1] = 1;
+    vmem[IOCB + 10] = 0x0C;
+    pokew_raw(IOCB + 6, bus_w(0xE406));     /* put vector, for fast output */
+
+    bus_write(0xD20E, 0xC0);                /* IRQEN: BREAK and keyboard */
+    bus_write(0xD20F, 0x03);                /* SKCTL */
+    shadows_to_hardware();
+    bus_write(0xD40E, 0x40);                /* NMIEN: vertical blank */
+}
+
+/* ---- the D: device for binary files: the files of the boot disk ---------- */
+
+static struct pack_file df[8];
+
+static int d_open(int n)
+{
+    uint8_t spec[40];
+    char name[24];
+    uint16_t p = peekw(ICBALZ);
+    int len = 0;
+    while (len < (int)sizeof spec) {
+        uint8_t b = bus_read((uint16_t)(p + len));
+        if (b == 0x9B || b == 0)
+            break;
+        spec[len++] = b;
+    }
+    pack_spec_name(spec, len, name, sizeof name);
+    return pack_open(&df[n], name, vmem[ICAX1Z]);
+}
+
+static int d_get(int n, uint8_t *c)
+{
+    if (!df[n].open)
+        return 133;
+    return pack_getc(&df[n], c);
+}
+
+static int d_special(int n)
+{
+    struct pack_file *f = &df[n];
+    switch (vmem[ICCOMZ]) {
+    case 37:                                /* POINT: AUX3/4 sector, AUX5 byte */
+        if (!f->open) return 133;
+        f->pos = (uint32_t)(peekw(ICAX3Z) * 125u + vmem[ICAX3Z + 2]);
+        if (f->pos > f->len) f->pos = f->len;
+        return 1;
+    case 38:                                /* NOTE */
+        if (!f->open) return 133;
+        pokew_raw(ICAX3Z, (uint16_t)(f->pos / 125));
+        vmem[ICAX3Z + 2] = (uint8_t)(f->pos % 125);
+        return 1;
+    case 254:
+    case 32: case 33: case 35: case 36:     /* format, rename, delete, (un)lock */
+        return 144;
+    default:
+        return 146;
+    }
+}
+
+/* ---- the disk drive: D1: holds the booted disk image --------------------- */
+
+static uint8_t *atr;                        /* image data after the 16-byte header */
+static uint32_t atr_bytes;
+static int atr_secsize, atr_sectors;
+
+static void atr_mount(const uint8_t *data, uint32_t len)
+{
+    atr = 0;
+    if (len < 16 || data[0] != 0x96 || data[1] != 0x02)
+        return;
+    uint32_t bytes = ((uint32_t)data[2] | (uint32_t)data[3] << 8 | (uint32_t)data[6] << 16) * 16;
+    if (bytes > len - 16)
+        bytes = len - 16;
+    atr = (uint8_t *)(data + 16);           /* writes go to the in-memory copy */
+    atr_bytes = bytes;
+    atr_secsize = data[4] | data[5] << 8;
+    if (atr_secsize != 256 && atr_secsize != 512)
+        atr_secsize = 128;
+    atr_sectors = atr_secsize == 128 ? (int)(bytes / 128)
+                : (int)(bytes < 384 ? bytes / 128 : 3 + (bytes - 384) / (uint32_t)atr_secsize);
+}
+
+/* where sector s starts, and its size; -1 if there is no such sector */
+static long atr_sector(int s, int *size)
+{
+    if (!atr || s < 1 || s > atr_sectors)
+        return -1;
+    long off;
+    if (atr_secsize == 128 || s <= 3) {
+        *size = 128;
+        off = (long)(s - 1) * 128;
+    } else {
+        *size = atr_secsize;
+        off = 384 + (long)(s - 4) * atr_secsize;
+    }
+    if (off + *size > (long)atr_bytes)
+        return -1;
+    return off;
+}
+
+static uint8_t sio(void)
+{
+    uint8_t dev = (uint8_t)(vmem[DDEVIC] + vmem[DUNIT] - 1);
+    uint8_t cmd = vmem[DCOMND];
+    uint16_t buf = peekw(DBUFLO), n = peekw(DBYTLO);
+    unsigned s = peekw(DAUX1);
+    if (dev != 0x31 || !atr)
+        return 138;                         /* nobody answers: timeout */
+    int size;
+    long off;
+    switch (cmd) {
+    case 0x52:                              /* read sector */
+        off = atr_sector((int)s, &size);
+        if (off < 0)
+            return 144;
+        for (int i = 0; i < size && i < n; i++)
+            bus_write((uint16_t)(buf + i), atr[off + i]);
+        return 1;
+    case 0x50: case 0x57:                   /* put / write sector */
+        off = atr_sector((int)s, &size);
+        if (off < 0)
+            return 144;
+        for (int i = 0; i < size && i < n; i++)
+            atr[off + i] = bus_read((uint16_t)(buf + i));
+        return 1;
+    case 0x53: {                            /* status */
+        uint8_t st[4] = { (uint8_t)(atr_secsize == 128 ? 0x10 : 0x30), 0xFF, 0xE0, 0x00 };
+        for (int i = 0; i < 4 && i < n; i++)
+            bus_write((uint16_t)(buf + i), st[i]);
+        return 1;
+    }
+    case 0x21: case 0x22:                   /* format */
+        memset(atr, 0, atr_bytes);
+        for (int i = 0; i < n && i < 128; i++)
+            bus_write((uint16_t)(buf + i), 0xFF);
+        return 1;
+    default:
+        return 139;                         /* device NAK */
+    }
+}
+
+static void sio_trap(void)
+{
+    uint8_t st = sio();
+    vmem[DSTATS] = st;
+    set_y_status(st);
+}
+
+static void dskinv_trap(void)
+{
+    uint8_t cmd = vmem[DCOMND];
+    vmem[DDEVIC] = 0x31;
+    vmem[DTIMLO] = 15;
+    if (cmd == 0x53) {
+        pokew_raw(DBUFLO, DVSTAT);
+        pokew_raw(DBYTLO, 4);
+    } else {
+        unsigned s = peekw(DAUX1);
+        pokew_raw(DBYTLO, (uint16_t)((s > 3 && atr_secsize != 128) ? atr_secsize : 128));
+    }
+    sio_trap();
+}
+
+/* ---- CIO ------------------------------------------------------------------- */
+
+static struct {
+    uint8_t x, cmd, op, last;
+    uint16_t table, buf, len, count;
+    int get, rec, single, implied, eol_sent, trunc;
+} cs;
+
+static int find_device(uint8_t *unit)
+{
+    uint16_t name = peekw(ICBALZ);
+    uint8_t letter = bus_read(name) & 0x7F, c1 = bus_read((uint16_t)(name + 1));
+    *unit = 1;
+    if (c1 >= '1' && c1 <= '9')
+        *unit = (uint8_t)(c1 - '0');
+    for (int i = 33; i >= 0; i -= 3)        /* from the end, like the OS */
+        if (vmem[HATABS + i] == letter)
+            return i;
+    return -1;
+}
+
+static void cio_done(uint8_t st)
+{
+    vmem[ICSTAZ] = st;
+    memcpy(vmem + IOCB + cs.x, vmem + ICHIDZ, 12);
+    cpu.x = cs.x;
+    cpu.a = vmem[CIOCHR];
+    set_y_status(st);
+    cpu.pc = a_rts;
+}
+
+static void call_handler(int op, uint8_t a)
+{
+    cs.op = (uint8_t)op;
+    cpu.x = cs.x;
+    cpu.a = a;
+    call6502((uint16_t)(bus_w((uint16_t)(cs.table + 2 * op)) + 1), a_cioret);
+}
+
+static void put_next(void)
+{
+    uint8_t c;
+    if (cs.single)
+        c = vmem[CIOCHR];
+    else if (cs.eol_sent)
+        c = 0x9B;
+    else
+        c = bus_read((uint16_t)(cs.buf + cs.count));
+    cs.last = c;
+    vmem[CIOCHR] = c;
+    call_handler(OP_PUT, c);
+}
+
+static void transfer_done(uint8_t st)
+{
+    if (!cs.single)
+        pokew_raw(ICBLLZ, cs.count);
+    cio_done(st);
+}
+
+static void cio_entry(void)
+{
+    cs.x = cpu.x;
+    vmem[CIOCHR] = cpu.a;
+    if (cs.x & 0x8F) {
+        cpu.pc = a_rts;
+        set_y_status(134);
+        return;
+    }
+    memcpy(vmem + ICHIDZ, vmem + IOCB + cs.x, 12);
+    vmem[ICIDNO] = cs.x;
+    cs.cmd = vmem[ICCOMZ];
+    uint8_t hid = vmem[ICHIDZ], unit;
+    cs.implied = 0;
+    if (cs.cmd < 3) {
+        cio_done(132);
+        return;
+    }
+    if (cs.cmd == 3) {                      /* OPEN */
+        if (hid != 0xFF) {
+            cio_done(129);
+            return;
+        }
+        int h = find_device(&unit);
+        if (h < 0) {
+            cio_done(130);
+            return;
+        }
+        vmem[ICHIDZ] = (uint8_t)h;
+        vmem[ICDNOZ] = unit;
+        cs.table = peekw((uint16_t)(HATABS + h + 1));
+        pokew_raw(ICPTLZ, bus_w((uint16_t)(cs.table + 6)));
+        call_handler(OP_OPEN, cpu.a);
+        return;
+    }
+    if (hid == 0xFF) {
+        if (cs.cmd == 12) {                 /* closing a closed IOCB is fine */
+            cio_done(1);
+            return;
+        }
+        if (cs.cmd >= 13) {                 /* STATUS / XIO by name: implied open */
+            int h = find_device(&unit);
+            if (h < 0) {
+                cio_done(130);
+                return;
+            }
+            vmem[ICHIDZ] = (uint8_t)h;
+            vmem[ICDNOZ] = unit;
+            cs.table = peekw((uint16_t)(HATABS + h + 1));
+            cs.implied = 1;
+            call_handler(cs.cmd == 13 ? OP_STATUS : OP_SPECIAL, cpu.a);
+            return;
+        }
+        cio_done(133);
+        return;
+    }
+    cs.table = peekw((uint16_t)(HATABS + hid + 1));
+    if (cs.cmd == 12) { call_handler(OP_CLOSE, cpu.a); return; }
+    if (cs.cmd == 13) { call_handler(OP_STATUS, cpu.a); return; }
+    if (cs.cmd >= 14) { call_handler(OP_SPECIAL, cpu.a); return; }
+
+    cs.get = cs.cmd < 8;
+    cs.rec = !(cs.cmd & 2);
+    uint8_t aux1 = vmem[ICAX1Z];
+    if (cs.get && !(aux1 & 4)) {
+        cio_done(131);
+        return;
+    }
+    if (!cs.get && !(aux1 & 8)) {
+        cio_done(135);
+        return;
+    }
+    cs.buf = peekw(ICBALZ);
+    cs.len = peekw(ICBLLZ);
+    cs.count = 0;
+    cs.single = cs.len == 0;
+    cs.eol_sent = cs.trunc = 0;
+    if (cs.get)
+        call_handler(OP_GET, cpu.a);
+    else
+        put_next();
+}
+
+static void cio_return(void)
+{
+    uint8_t st = cpu.y;
+    switch (cs.op) {
+    case OP_OPEN:
+        if (st >= 128)
+            vmem[ICHIDZ] = 0xFF;
+        cio_done(st);
+        return;
+    case OP_CLOSE:
+        vmem[ICHIDZ] = 0xFF;
+        pokew_raw(ICPTLZ, (uint16_t)(a_rts - 1));
+        cio_done(st);
+        return;
+    case OP_STATUS:
+    case OP_SPECIAL:
+        if (cs.implied)
+            vmem[ICHIDZ] = 0xFF;
+        cio_done(st);
+        return;
+    case OP_GET: {
+        if (st >= 128) {
+            transfer_done(st);
+            return;
+        }
+        uint8_t c = cpu.a;
+        vmem[CIOCHR] = c;
+        if (cs.single) {
+            transfer_done(st);
+            return;
+        }
+        if (cs.rec) {
+            if (cs.count < cs.len)
+                bus_write((uint16_t)(cs.buf + cs.count++), c);
+            else
+                cs.trunc = 1;
+            if (c == 0x9B) {
+                transfer_done(cs.trunc ? 137 : st);
+                return;
+            }
+        } else {
+            bus_write((uint16_t)(cs.buf + cs.count++), c);
+            if (cs.count >= cs.len) {
+                transfer_done(st);
+                return;
+            }
+        }
+        call_handler(OP_GET, cpu.a);
+        return;
+    }
+    case OP_PUT:
+        if (st >= 128 || cs.single || cs.eol_sent) {
+            transfer_done(st);
+            return;
+        }
+        cs.count++;
+        if (cs.rec && cs.last == 0x9B) {
+            transfer_done(st);
+            return;
+        }
+        if (cs.count >= cs.len) {
+            if (!cs.rec) {
+                transfer_done(st);
+                return;
+            }
+            cs.eol_sent = 1;                /* a record always ends with EOL */
+        }
+        put_next();
+        return;
+    }
+}
+
+/* the handlers in C: E: S: K: P: C: (RETRO OS's own) and D: */
+static void dev_trap(int dev, int op)
+{
+    int n = (cpu.x >> 4) & 7, err = 0;
+    uint8_t c = cpu.a;
+    uint8_t spec[64];
+    int len = 0;
+    if (op == OP_OPEN || op == OP_SPECIAL) {
+        uint16_t p = peekw(ICBALZ);
+        while (len < (int)sizeof spec) {
+            uint8_t b = bus_read((uint16_t)(p + len));
+            if (b == 0x9B || b == 0)
+                break;
+            spec[len++] = b;
+        }
+    }
+    if (dev == DEV_D) {
+        int st;
+        switch (op) {
+        case OP_OPEN:    st = d_open(n); break;
+        case OP_CLOSE:   df[n].open = 0; st = 1; break;
+        case OP_GET:     st = d_get(n, &c); break;
+        case OP_PUT:     st = 135; break;
+        case OP_STATUS:  st = 1; break;
+        default:         st = d_special(n); break;
+        }
+        cpu.a = c;
+        set_y_status((uint8_t)st);
+        return;
+    }
+    switch (op) {
+    case OP_OPEN:
+        err = cio_open(n, vmem[ICAX1Z], vmem[ICAX2Z], spec, len);
+        break;
+    case OP_CLOSE:
+        err = cio_close(n);
+        break;
+    case OP_GET:
+        err = cio_get(n, &c);
+        if (err == K_WOULD_BLOCK) {         /* no key yet: try again later */
+            cpu.pc = (uint16_t)(cpu.pc - 2);
+            return;
+        }
+        break;
+    case OP_PUT:
+        err = cio_put(n, c);
+        break;
+    case OP_STATUS:
+        err = cio_status(n);
+        break;
+    default:
+        err = cio_xio(n, vmem[ICCOMZ], vmem[ICAX1Z], vmem[ICAX2Z], spec, len);
+        break;
+    }
+    cpu.a = c;
+    set_y_status((uint8_t)(err ? err : 1));
+}
+
+/* ---- vertical blank ----------------------------------------------------- */
+
+static void vbi_stage1_clock(void)
+{
+    if (++vmem[RTCLOK + 2] == 0) {
+        if (++vmem[RTCLOK + 1] == 0)
+            ++vmem[RTCLOK];
+        if (!(vmem[ATRACT] & 0x80) && (++vmem[ATRACT] & 0x80))
+            vmem[ATRACT] = 0xFE;
+    }
+    if (vmem[ATRACT] & 0x80) {
+        vmem[COLRSH] = vmem[RTCLOK + 1];
+        vmem[DRKMSK] = 0xF6;
+    } else {
+        vmem[COLRSH] = 0;
+        vmem[DRKMSK] = 0xFE;
+    }
+}
+
+/* the timer at CDTMV1 + 2 * i counts down; 1 when it just reached zero */
+static int tick_timer(int i)
+{
+    uint16_t a = (uint16_t)(CDTMV1 + 2 * i);
+    uint16_t v = peekw(a);
+    if (!v)
+        return 0;
+    pokew_raw(a, (uint16_t)(v - 1));
+    return v == 1;
+}
+
+static void vbi_stage2_work(void)
+{
+    shadows_to_hardware();
+    bus_write(0xD01F, 0x08);                /* console speaker off */
+
+    /* keyboard auto-repeat */
+    if (kbd_key_down()) {
+        if (vmem[SRTIMR] && --vmem[SRTIMR] == 0) {
+            vmem[SRTIMR] = vmem[KEYREP];
+            uint8_t code = pokey_kbcode;
+            if ((code & 0x3F) != 0x11 && code != 0x9F)
+                vmem[CH] = code;
+        }
+    } else
+        vmem[SRTIMR] = 0;
+
+    for (int i = 2; i < 5; i++)             /* CDTMV3-5 clear their flags */
+        if (tick_timer(i))
+            vmem[(uint16_t)(CDTMF3 + 2 * (i - 2))] = 0;
+
+    uint8_t pa = bus_read(0xD300);
+    vmem[STICK0] = pa & 15;
+    vmem[STICK0 + 1] = pa >> 4;
+    vmem[STICK0 + 2] = pa & 15;
+    vmem[STICK0 + 3] = pa >> 4;
+    for (int i = 0; i < 4; i++) {
+        uint8_t t = (pa >> (i < 2 ? 2 + i : i)) & 1;
+        vmem[PTRIG0 + i] = vmem[PTRIG0 + 4 + i] = t;
+    }
+    for (int i = 0; i < 8; i++)
+        vmem[PADDL0 + i] = bus_read((uint16_t)(0xD200 + (i & 3)));
+    for (int i = 0; i < 4; i++)
+        vmem[STRIG0 + i] = bus_read((uint16_t)(0xD010 + (i & 1)));
+}
+
+void xos_idle_vbi(void)
+{
+    vbi_stage1_clock();
+    tick_timer(0);
+    tick_timer(1);
+    vbi_stage2_work();
+}
+
+/* ---- keyboard ------------------------------------------------------------- */
+
+void xos_key_event(int code)
+{
+    vmem[ATRACT] = 0;
+    if ((code & 0x3F) == 0x11) {            /* HELP */
+        vmem[HELPFG] = (uint8_t)code;
+        return;
+    }
+    if (code == 0x9F) {                     /* Ctrl+1: stop/start the screen */
+        vmem[SSFLAG] ^= 0xFF;
+        return;
+    }
+    vmem[CH] = (uint8_t)code;
+    vmem[CH1] = (uint8_t)code;
+    vmem[SRTIMR] = vmem[KRPDEL];
+}
+
+void xos_break_event(void)
+{
+    vmem[BRKKEY] = 0;
+    vmem[SSFLAG] = 0;
+    vmem[CRSINH] = 0;
+    vmem[ATRACT] = 0;
+}
+
+static void irq_dispatch(void)
+{
+    static const struct { uint8_t bit; uint16_t vec; } order[] = {
+        { 0x20, VSERIN }, { 0x10, VSEROR }, { 0x08, VSEOC }, { 0x01, VTIMR1 },
+        { 0x02, VTIMR2 }, { 0x04, VTIMR4 }, { 0x40, VKEYBD }, { 0x80, BRKKY },
+    };
+    uint8_t pending = (uint8_t)(~pokey_irqst & pokey_irqen);
+    for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
+        if (pending & order[i].bit) {
+            bus_write(0xD20E, (uint8_t)(vmem[POKMSK] & ~order[i].bit));
+            bus_write(0xD20E, vmem[POKMSK]);
+            cpu.pc = peekw(order[i].vec);
+            return;
+        }
+    uint8_t p = vmem[0x100 + (uint8_t)(cpu.s + 2)];   /* the stacked status */
+    if (p & FLAG_B) {
+        cpu.pc = peekw(VBREAK);
+        return;
+    }
+    cpu.pc = a_plarti;
+}
+
+/* ---- math pack ------------------------------------------------------------ */
+
+static void fp_get(uint16_t a, fp_t *f)
+{
+    for (int i = 0; i < 6; i++)
+        f->b[i] = bus_read((uint16_t)(a + i));
+}
+
+static void fp_put(uint16_t a, const fp_t *f)
+{
+    for (int i = 0; i < 6; i++)
+        bus_write((uint16_t)(a + i), f->b[i]);
+}
+
+static void math_trap(int fn)
+{
+    fp_t a, b, r;
+    int err = 0;
+    fp_get(FR0, &a);
+    fp_get(FR1, &b);
+    switch (fn) {
+    case FP_AFP: {
+        uint8_t s[64];
+        uint16_t p = peekw(INBUFF);
+        for (int i = 0; i < 64; i++)
+            s[i] = bus_read((uint16_t)(p + i));
+        int pos = vmem[CIX];
+        if (fp_parse(s, 64, &pos, &r, 1)) {
+            set_carry(1);
+            return;
+        }
+        vmem[CIX] = (uint8_t)pos;
+        fp_put(FR0, &r);
+        set_carry(0);
+        return;
+    }
+    case FP_FASC: {
+        char out[16];
+        int n = fp_format(&a, out);
+        for (int i = 0; i < n; i++)
+            vmem[LBUFF + i] = (uint8_t)(out[i] | (i == n - 1 ? 0x80 : 0));
+        pokew_raw(INBUFF, LBUFF);
+        return;
+    }
+    case FP_IFP:
+        fp_from_uint(&r, peekw(FR0));
+        fp_put(FR0, &r);
+        return;
+    case FP_FPI: {
+        unsigned v;
+        if (fp_fpi(&a, &v) < 0) {
+            set_carry(1);
+            return;
+        }
+        pokew_raw(FR0, (uint16_t)v);
+        set_carry(0);
+        return;
+    }
+    case FP_ZFR0:
+        memset(vmem + FR0, 0, 6);
+        return;
+    case FP_ZF1:
+        for (int i = 0; i < 6; i++)
+            vmem[(uint8_t)(cpu.x + i)] = 0;
+        return;
+    case FP_FSUB: err = fp_sub(&r, &a, &b); break;
+    case FP_FADD: err = fp_add(&r, &a, &b); break;
+    case FP_FMUL: err = fp_mul(&r, &a, &b); break;
+    case FP_FDIV: err = fp_div(&r, &a, &b); break;
+    case FP_PLYEVL: {                       /* FR0 = P(FR0), coefficients at X/Y */
+        uint16_t p = (uint16_t)(cpu.x | cpu.y << 8);
+        int n = cpu.a;
+        fp_t x = a, c;
+        fp_zero(&r);
+        for (int i = 0; i < n && !err; i++) {
+            fp_get((uint16_t)(p + 6 * i), &c);
+            err = fp_mul(&r, &r, &x);
+            if (!err)
+                err = fp_add(&r, &r, &c);
+        }
+        break;
+    }
+    case FP_FLD0R: fp_get((uint16_t)(cpu.x | cpu.y << 8), &r); fp_put(FR0, &r); return;
+    case FP_FLD0P: fp_get(peekw(FLPTR), &r); fp_put(FR0, &r); return;
+    case FP_FLD1R: fp_get((uint16_t)(cpu.x | cpu.y << 8), &r); fp_put(FR1, &r); return;
+    case FP_FLD1P: fp_get(peekw(FLPTR), &r); fp_put(FR1, &r); return;
+    case FP_FST0R: fp_put((uint16_t)(cpu.x | cpu.y << 8), &a); return;
+    case FP_FST0P: fp_put(peekw(FLPTR), &a); return;
+    case FP_FMOVE: fp_put(FR1, &a); return;
+    case FP_EXP:   err = fp_exp(&r, &a); break;
+    case FP_EXP10: {
+        fp_t ten;
+        fp_from_uint(&ten, 10);
+        err = fp_pow(&r, &ten, &a);
+        break;
+    }
+    case FP_LOG:   err = fp_log(&r, &a); break;
+    case FP_LOG10: err = fp_clog(&r, &a); break;
+    }
+    if (!err)
+        fp_put(FR0, &r);
+    set_carry(err != 0);
+}
+
+/* ---- loading and booting ---------------------------------------------------- */
+
+static struct {
+    int first;
+    uint16_t first_start;
+} xex;
+
+static int xex_byte(void)
+{
+    uint8_t c;
+    return d_get(1, &c) == 1 ? c : -1;
+}
+
+/* Binary load, like DOS: segments go to memory; an INITAD set by a segment
+ * is called at once; at the end RUNAD (or the first segment) is run with
+ * JSR, so a program that returns goes back to DOS. The file stays open on
+ * IOCB #1 meanwhile, for loaders that read the rest themselves. */
+static void xex_continue(void)
+{
+    for (;;) {
+        int lo = xex_byte(), hi = xex_byte();
+        if (lo < 0 || hi < 0)
+            break;
+        uint16_t start = (uint16_t)(lo | hi << 8);
+        if (start == 0xFFFF) {
+            lo = xex_byte();
+            hi = xex_byte();
+            if (lo < 0 || hi < 0)
+                break;
+            start = (uint16_t)(lo | hi << 8);
+        }
+        lo = xex_byte();
+        hi = xex_byte();
+        if (lo < 0 || hi < 0)
+            break;
+        uint16_t end = (uint16_t)(lo | hi << 8);
+        if (end < start)
+            break;
+        if (xex.first) {
+            xex.first = 0;
+            xex.first_start = start;
+        }
+        pokew_raw(INITAD, 0);
+        int ok = 1;
+        for (uint32_t a = start; a <= end; a++) {
+            int b = xex_byte();
+            if (b < 0) {
+                ok = 0;
+                break;
+            }
+            bus_write((uint16_t)a, (uint8_t)b);
+        }
+        if (!ok)
+            break;
+        uint16_t init = peekw(INITAD);
+        if (init) {
+            call6502(init, a_loadret);
+            return;
+        }
+    }
+    df[1].open = 0;
+    vmem[IOCB + 16] = 0xFF;
+    uint16_t run = peekw(RUNAD);
+    if (!run)
+        run = xex.first_start;
+    if (!run) {
+        machine_stop(MACHINE_EXIT);
+        return;
+    }
+    call6502(run, a_exit);
+}
+
+static void start_xex(void)
+{
+    vmem[BOOTQ] = 1;                        /* as if DOS had been booted */
+    memset(df, 0, sizeof df);
+    df[1].open = 1;
+    df[1].p = media_data;
+    df[1].len = media_len;
+    vmem[IOCB + 16] = 15;                   /* IOCB #1: D:, read */
+    vmem[IOCB + 16 + 1] = 1;
+    vmem[IOCB + 16 + 2] = 7;
+    vmem[IOCB + 16 + 10] = 4;
+    pokew_raw(RUNAD, 0);
+    xex.first = 1;
+    xex.first_start = 0;
+    xex_continue();
+}
+
+static void start_atr(void)
+{
+    atr_mount(media_data, media_len);
+    int size;
+    long off = atr_sector(1, &size);
+    if (off < 0) {
+        machine_stop(MACHINE_EXIT);
+        return;
+    }
+    const uint8_t *s1 = atr + off;
+    int nsec = s1[1] ? s1[1] : 256;
+    uint16_t load = (uint16_t)(s1[2] | s1[3] << 8);
+    vmem[DFLAGS] = s1[0];
+    vmem[DBSECT] = s1[1];
+    pokew_raw(BOOTAD, load);
+    pokew_raw(DOSINI, (uint16_t)(s1[4] | s1[5] << 8));
+    for (int i = 0; i < nsec; i++) {
+        off = atr_sector(1 + i, &size);
+        if (off < 0)
+            break;
+        for (int j = 0; j < 128; j++)
+            bus_write((uint16_t)(load + 128 * i + j), atr[off + j]);
+    }
+    boot_phase = 1;
+    call6502((uint16_t)(load + 6), a_bootret);
+}
+
+static void start_car(void)
+{
+    cart_flags_addr = 0xBFFD;
+    boot_phase = 10;
+    call6502(bus_w(0xBFFE), a_bootret);     /* JSR (CARTINI) */
+}
+
+static void boot_continue(void)
+{
+    switch (boot_phase) {
+    case 1:                                 /* boot code returned */
+        if (cpu.p & FLAG_C) {               /* boot error */
+            machine_stop(MACHINE_EXIT);
+            return;
+        }
+        vmem[BOOTQ] |= 1;
+        boot_phase = 2;
+        call6502(peekw(DOSINI), a_bootret);
+        return;
+    case 2:
+    case 22:
+        vmem[COLDST] = 0;
+        if (media == MEDIA_CAR && (bus_read(0xBFFD) & 4)) {
+            cpu.pc = bus_w(0xBFFA);
+            return;
+        }
+        cpu.pc = peekw(DOSVEC);             /* a_exit unless DOS set it */
+        return;
+    case 10:                                /* the cartridge's init returned */
+        vmem[COLDST] = 0;
+        if (bus_read(0xBFFD) & 4)
+            cpu.pc = bus_w(0xBFFA);         /* JMP (CARTCS) */
+        else
+            machine_stop(MACHINE_EXIT);
+        return;
+    case 20:                                /* warm start: after DOSINI */
+        boot_phase = 21;
+        if (media == MEDIA_CAR) {
+            call6502(bus_w(0xBFFE), a_bootret);
+            return;
+        }
+        /* fall through */
+    case 21:
+        boot_phase = 22;
+        if (media == MEDIA_CAR && (bus_read(0xBFFD) & 4)) {
+            cpu.pc = bus_w(0xBFFA);
+            return;
+        }
+        if (vmem[BOOTQ] & 1) {
+            cpu.pc = peekw(DOSVEC);
+            return;
+        }
+        machine_stop(MACHINE_EXIT);
+        return;
+    }
+}
+
+int xos_media_kind(const char *name, const uint8_t *data, uint32_t len)
+{
+    const char *dot = strchr(name, '.');
+    const char *ext = dot ? dot + 1 : "";
+    if (len >= 16 && data[0] == 0x96 && data[1] == 0x02)
+        return MEDIA_ATR;
+    if (len >= 16 && !memcmp(data, "CART", 4))
+        return machine_cart_type(data[7], len - 16) ? MEDIA_CAR : -1;
+    if (len >= 6 && data[0] == 0xFF && data[1] == 0xFF)
+        return MEDIA_XEX;
+    if (!strcmp(ext, "ROM") && (len == 8192 || len == 16384))
+        return MEDIA_CAR;
+    return -1;
+}
+
+static void cpu_start_state(void)
+{
+    cpu.s = 0xFF;
+    cpu.p = FLAG_U;                         /* interrupts on */
+    cpu.a = cpu.x = cpu.y = 0;
+    cpu.jammed = 0;
+    cpu.nmi_pending = 0;
+}
+
+void xos_power_on(int kind, const uint8_t *data, uint32_t len)
+{
+    media = kind;
+    media_data = data;
+    media_len = len;
+    build_rom();
+    memset(vmem, 0, 65536);
+    machine_hw_reset();
+    if (kind == MEDIA_CAR) {
+        if (!memcmp(data, "CART", 4))
+            machine_insert_cart(data + 16, len - 16, data[7]);
+        else
+            machine_insert_cart(data, len, len == 8192 ? 1 : 2);
+    }
+    atr = 0;
+    if (kind == MEDIA_ATR)
+        atr_mount(data, len);
+    os_init(1);
+    cpu_start_state();
+    switch (kind) {
+    case MEDIA_XEX: start_xex(); break;
+    case MEDIA_ATR: start_atr(); break;
+    default:        start_car(); break;
+    }
+}
+
+void xos_warm(void)
+{
+    machine_hw_reset();
+    cpu_start_state();
+    memset(df, 0, sizeof df);
+    os_init(0);
+    boot_phase = 20;
+    if (vmem[BOOTQ] & 1)
+        call6502(peekw(DOSINI), a_bootret);
+    else
+        boot_continue();
+}
+
+/* ---- the trap dispatcher -------------------------------------------------- */
+
+void xos_trap(uint8_t n)
+{
+    if (n >= T_DEV && n < T_DEV + NDEV * 8) {
+        dev_trap((n - T_DEV) >> 3, (n - T_DEV) & 7);
+        return;
+    }
+    if (n >= T_FP && n < T_FP + FP_N) {
+        math_trap(n - T_FP);
+        return;
+    }
+    switch (n) {
+    case T_COLD:
+        xos_power_on(media, media_data, media_len);
+        return;
+    case T_WARM:
+        xos_warm();
+        return;
+    case T_EXIT:
+        machine_stop(MACHINE_EXIT);
+        return;
+    case T_BOOT:
+        boot_continue();
+        return;
+    case T_LOAD:
+        xex_continue();
+        return;
+    case T_VBI1:
+        vbi_stage1_clock();
+        if (tick_timer(0)) {
+            call6502(peekw(CDTMA1), a_vbi2);
+            return;
+        }
+        cpu.pc = a_vbi2;
+        return;
+    case T_VBI2: {
+        uint8_t p = vmem[0x100 + (uint8_t)(cpu.s + 4)];
+        if (vmem[CRITIC] || (p & FLAG_I)) { /* interrupted critical code */
+            cpu.pc = a_xitvbv;
+            return;
+        }
+        vbi_stage2_work();
+        if (tick_timer(1)) {
+            call6502(peekw(CDTMA2), a_vbi3);
+            return;
+        }
+        cpu.pc = a_vbi3;
+        return;
+    }
+    case T_VBI3:
+        cpu.pc = peekw(VVBLKD);
+        return;
+    case T_IRQ:
+        irq_dispatch();
+        return;
+    case T_KEYB:
+        xos_key_event(pokey_kbcode);
+        return;
+    case T_BRKKEY:
+        xos_break_event();
+        return;
+    case T_CIO:
+        cio_entry();
+        return;
+    case T_CIORET:
+        cio_return();
+        return;
+    case T_SIO:
+        sio_trap();
+        return;
+    case T_DSKINV:
+        dskinv_trap();
+        return;
+    case T_SETVBV: {
+        int which = cpu.a;
+        if (which >= 1 && which <= 7)
+            pokew_raw((uint16_t)(CDTMV1 + 2 * (which - 1)), (uint16_t)(cpu.y | cpu.x << 8));
+        return;
+    }
+    default:                                /* not ours: behave like a JAM */
+        cpu.jammed = 1;
+        cpu.pc = (uint16_t)(cpu.pc - 2);
+        return;
+    }
+}

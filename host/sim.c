@@ -16,6 +16,13 @@
  *   {BREAK} {RESET} {COLD} {START} {SELECT} {OPTION} {HELP}
  *   {WAIT n}   let n frames (1/50 s) pass, e.g. while a program runs
  *   {SNAP}     extra screenshot: shot-1.png, shot-2.png, ...
+ *   {STICK n}  joystick 0 as STICK(0) reads it: 15 centre, 14 up, 13 down,
+ *              11 left, 7 right (combinations allowed)
+ *   {TRIG n}   fire button: 1 pressed, 0 released
+ *
+ * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. While a 6502
+ * program runs, the script goes on frame by frame; it should end with a
+ * {WAIT n} to let the program run before the final screenshot.
  */
 #include <setjmp.h>
 #include <stdio.h>
@@ -29,7 +36,10 @@
 #include "cio.h"
 #include "display.h"
 #include "keyboard.h"
+#include "machine.h"
 #include "memmap.h"
+#include "pack.h"
+#include "antic.h"
 #include "video.h"
 
 #define W 800
@@ -38,6 +48,7 @@ uint8_t sim_framebuffer[W * H];
 
 void sim_kbd_init(void);
 void sim_set_consol(int bits);
+void sim_set_stick(int bits, int trig);
 void sim_request_reset(int how);
 
 /* ---- fake hardware ------------------------------------------------------ */
@@ -165,6 +176,55 @@ static void write_png(const char *path)
     free(z);
 }
 
+static char ascii_of(uint8_t code)
+{
+    code &= 0x7F;
+    int ch = code < 64 ? code + 32 : code < 96 ? code - 64 : code;
+    return (ch >= 32 && ch < 123 && ch != 96) ? (char)ch : '?';
+}
+
+/* While a 6502 program runs: follow its display list and print every
+ * ANTIC mode 2 line (text) found on it. */
+static void write_text_machine(FILE *f)
+{
+    uint16_t dl = peekw(0x0230), msc = 0;
+    int lines = 0, rows = 0;
+    for (int n = 0; n < 300 && lines < 240; n++) {
+        uint8_t ir = antic_mem(dl++);
+        int mode = ir & 15;
+        if (mode == 0) { lines += ((ir >> 4) & 7) + 1; continue; }
+        if (mode == 1) {
+            uint16_t to = (uint16_t)(antic_mem(dl) | antic_mem((uint16_t)(dl + 1)) << 8);
+            if (ir & 0x40)
+                break;
+            dl = to;
+            continue;
+        }
+        if (ir & 0x40) {
+            msc = (uint16_t)(antic_mem(dl) | antic_mem((uint16_t)(dl + 1)) << 8);
+            dl += 2;
+        }
+        static const int bytes[16] = { 0, 0, 40, 40, 40, 40, 20, 20, 10, 10, 20, 20, 20, 40, 40, 40 };
+        static const int height[16] = { 0, 0, 8, 10, 8, 16, 8, 16, 8, 4, 4, 2, 1, 2, 1, 1 };
+        if (mode == 2 || mode == 3) {
+            char line[41];
+            int len = 0;
+            for (int c = 0; c < 40; c++) {
+                line[c] = ascii_of(antic_mem((uint16_t)(msc + c)));
+                if (line[c] != ' ')
+                    len = c + 1;
+            }
+            line[len] = 0;
+            fprintf(f, "%s\n", line);
+            rows++;
+        }
+        msc = (uint16_t)(msc + bytes[mode]);
+        lines += height[mode];
+    }
+    if (!rows)
+        fprintf(f, "(no text lines on the display list)\n");
+}
+
 /* The text screen as plain ASCII (inverse video dropped, graphics '?'). */
 static void write_text(const char *path)
 {
@@ -172,6 +232,11 @@ static void write_text(const char *path)
     if (!f) {
         perror(path);
         exit(1);
+    }
+    if (machine_active) {
+        write_text_machine(f);
+        fclose(f);
+        return;
     }
     uint16_t base = peekw(display_split() ? (vmem[SWPFLG] ? SAVMSC : TXTMSC) : SAVMSC);
     int rows = display_mode() == 0 ? 24 : display_split() ? 4 : 0;
@@ -217,6 +282,7 @@ static void snapshot(void)
 
 static const char *script;
 static int wait_frames, consol_frames;
+static int stick = 15, trig;
 
 static const struct { const char *name; int code; } keys[] = {
     { "RET", 12 }, { "UP", 14 | 0x80 }, { "DOWN", 15 | 0x80 },
@@ -272,10 +338,24 @@ static int next_event(void)
     }
     if (!strncmp(tok, "WAIT ", 5)) { wait_frames = atoi(tok + 5); return 0; }
     if (!strcmp(tok, "SNAP"))   { snapshot(); return 0; }
-    if (!strcmp(tok, "BREAK"))  { vmem[BRKKEY] = 0; return 0; }
-    if (!strcmp(tok, "RESET"))  os_reset(1);
-    if (!strcmp(tok, "COLD"))   os_reset(2);
-    if (!strcmp(tok, "HELP"))   { vmem[HELPFG] = 17; return 0; }
+    if (!strcmp(tok, "BREAK"))  { kbd_break(); return 0; }
+    if (!strcmp(tok, "RESET") || !strcmp(tok, "COLD")) {
+        int how = tok[0] == 'R' ? 1 : 2;
+        if (machine_active) {               /* the machine handles its RESET key */
+            sim_request_reset(how);
+            return 0;
+        }
+        os_reset(how);
+    }
+    if (!strcmp(tok, "HELP")) {
+        if (machine_active)
+            kbd_press(17);
+        else
+            vmem[HELPFG] = 17;
+        return 0;
+    }
+    if (!strncmp(tok, "STICK ", 6)) { stick = atoi(tok + 6) & 15; sim_set_stick(15 & ~stick, trig); return 0; }
+    if (!strncmp(tok, "TRIG ", 5))  { trig = atoi(tok + 5) != 0; sim_set_stick(15 & ~stick, trig); return 0; }
     if (!strcmp(tok, "START"))  { sim_set_consol(1); consol_frames = 2; return 0; }
     if (!strcmp(tok, "SELECT")) { sim_set_consol(2); consol_frames = 2; return 0; }
     if (!strcmp(tok, "OPTION")) { sim_set_consol(4); consol_frames = 2; return 0; }
@@ -294,9 +374,27 @@ static int timers_running(void)
     return consol_frames > 0;
 }
 
+/* A 6502 program runs: one frame of the script. */
+void sim_machine_frame(void)
+{
+    static unsigned long frames;
+    fake_ms += 20;
+    if (++frames > 500000UL) {
+        fprintf(stderr, "sim: 6502 program still running after 500000 frames\n");
+        finish();
+    }
+    if (timers_running() || machine_key_pending())
+        return;
+    next_event();
+}
+
 /* The OS is waiting (for a key, a console button, a delay...). */
 void kbd_idle(void)
 {
+    if (machine_active) {
+        machine_idle();
+        return;
+    }
     frame();
     if (timers_running())
         return;
@@ -305,8 +403,12 @@ void kbd_idle(void)
 
 void delay_ms(uint32_t ms)
 {
-    for (; ms >= 20; ms -= 20)
-        frame();
+    for (; ms >= 20; ms -= 20) {
+        if (machine_active)
+            machine_idle();
+        else
+            frame();
+    }
 }
 
 static jmp_buf restart;
@@ -366,6 +468,7 @@ int main(int argc, char **argv)
         out_base[n - 4] = 0;
 
     sim_kbd_init();
+    pack_init();
     video_init();
     int how = setjmp(restart);              /* like kmain(): power on / RESET */
     if (how == 1)

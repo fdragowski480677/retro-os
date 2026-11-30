@@ -11,6 +11,7 @@
 #include "sound.h"
 #include "lib.h"
 #include "arch.h"
+#include "machine.h"
 
 uint8_t vmem[65536];
 extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
@@ -91,6 +92,8 @@ static uint8_t hardware_read(uint16_t a)
 
 uint8_t peek(uint16_t a)
 {
+    if (machine_active)                     /* the 6502's view, banking included */
+        return bus_read(a);
     if (a >= 0xD000 && a < 0xD800)
         return hardware_read(a);
     return vmem[a];
@@ -98,6 +101,10 @@ uint8_t peek(uint16_t a)
 
 void poke(uint16_t a, uint8_t v)
 {
+    if (machine_active) {
+        bus_write(a, v);
+        return;
+    }
     if (a >= 0xA000 && a < 0xD000)          /* BASIC ROM and OS ROM */
         return;
     if (a >= 0xD800)                        /* OS ROM, including the font */
@@ -126,6 +133,8 @@ void poke(uint16_t a, uint8_t v)
  * interrupt, so it only touches memory and flags. */
 void memmap_vbi(void)
 {
+    if (machine_active)                     /* the 6502 OS has its own VBI */
+        return;
     if (++vmem[RTCLOK + 2] == 0) {
         if (++vmem[RTCLOK + 1] == 0)
             ++vmem[RTCLOK];
@@ -150,6 +159,8 @@ void memmap_vbi(void)
 
 void memmap_service(void)
 {
+    if (machine_active)
+        return;
     if (colors_dirty) {
         colors_dirty = 0;
         display_colors();

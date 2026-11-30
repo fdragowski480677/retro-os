@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Generate kernel/palette.c: an approximation of the Atari 8-bit (GTIA)
-128-colour palette - 16 hues x 8 luminances.
+palette - 16 hues x 8 luminances (atari_palette, what colour registers
+can hold) and 16 hues x 16 luminances (atari_palette256, which GTIA mode 9
+needs; the odd luminances lie halfway between the even ones).
 
 An Atari colour byte is HHHHLLL0: hue in the high nibble, luminance in
 bits 1-3. Hue 0 is grey; hues 1..15 walk around the colour wheel starting
@@ -20,7 +22,7 @@ def luma(r, g, b):
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 def atari_rgb(hue, lum):
-    y = lum / 7.0                       # 0.0 (black) .. 1.0 (white)
+    y = min(1.0, lum / 7.0)             # 0.0 (black) .. 1.0 (white)
     if hue == 0:
         r = g = b = y
     else:
@@ -40,6 +42,14 @@ def main(dst):
         for hue in range(16):
             row = ", ".join("{%3d,%3d,%3d}" % atari_rgb(hue, lum) for lum in range(8))
             f.write(f"    {row},  /* hue {hue:2d} */\n")
+        f.write("};\n\n")
+        f.write("/* index = Atari colour, i.e. hue*16 + lum (0-15) */\n")
+        f.write("const uint8_t atari_palette256[256][3] = {\n")
+        for hue in range(16):
+            for half in range(2):
+                row = ", ".join("{%3d,%3d,%3d}" % atari_rgb(hue, lum / 2.0)
+                                for lum in range(8 * half, 8 * half + 8))
+                f.write(f"    {row},\n")
         f.write("};\n")
 
 if __name__ == '__main__':

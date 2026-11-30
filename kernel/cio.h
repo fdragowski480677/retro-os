@@ -4,7 +4,8 @@
  *   S:  screen / graphics          K:  keyboard
  *   P:  printer - none connected, so ERROR 138 (timeout) like a real 65XE
  *   C:  cassette - a "tape" in RAM: CSAVE then CLOAD works until power-off
- *   D:  no DOS has been booted, so ERROR 130 (nonexistent device)
+ *   D:  the program files on the boot disk (read-only: ERROR 144 when
+ *       writing); with none there, no DOS was booted: ERROR 130
  *
  * All functions return 0 or an Atari error number (128..). */
 #ifndef CIO_H

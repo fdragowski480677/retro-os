@@ -23,9 +23,15 @@ int  kbd_key_down(void);
 int  kbd_code_for_char(uint8_t atascii);   /* Atari key code that types it, -1 if none */
 void kbd_press(int code);        /* store a key code in CH like the IRQ does */
 int  kbd_take_reset(void);       /* 0 none, 1 RESET, 2 power cycle */
+int  kbd_shift(void);            /* a SHIFT key is held (SKSTAT) */
+void kbd_break(void);            /* the BREAK key was pressed */
+const uint8_t *kbd_keydef(void); /* the 192-byte key table (plain, SHIFT, CONTROL) */
 void kbd_idle(void);             /* wait for something to happen */
 
-/* K: device. Returns 0, 128 (BREAK) or 136 (Ctrl+3, end of file). */
+/* K: device. Returns 0, 128 (BREAK) or 136 (Ctrl+3, end of file). While
+ * a 6502 program runs, it returns K_WOULD_BLOCK instead of waiting, so
+ * the program's interrupts keep running; the OS asks again later. */
+#define K_WOULD_BLOCK (-1)
 int  k_get(uint8_t *atascii);
 
 #endif

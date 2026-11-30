@@ -24,6 +24,7 @@ static int line_len, line_pos;
  * logical line, RETURN reads from there - so INPUT doesn't read its own
  * "?" prompt. */
 static int input_row = -1, input_col;
+static int input_active;                /* a line input paused by K_WOULD_BLOCK */
 
 static uint8_t to_internal(uint8_t c)
 {
@@ -163,6 +164,7 @@ static void leave(void)
 
 void e_reset_state(void)
 {
+    input_active = 0;
     cursor_drawn[0] = cursor_drawn[1] = 0;
     swapped = 0;
     vmem[ESCFLG] = 0;
@@ -450,13 +452,20 @@ int e_get_record(uint8_t *buf, int max, int *len)
 {
     int err;
     enter();
-    clamp();
-    input_row = ROW;
-    input_col = COL;
+    if (!input_active) {
+        clamp();
+        input_row = ROW;
+        input_col = COL;
+    }
     for (;;) {
         cursor_on();
         uint8_t c;
         err = k_get(&c);
+        if (err == K_WOULD_BLOCK) {         /* a 6502 program runs: come back later */
+            input_active = 1;
+            leave();
+            return err;
+        }
         cursor_off();
         if (err)
             break;
@@ -486,6 +495,7 @@ int e_get_record(uint8_t *buf, int max, int *len)
         if (COL == 33 && ROW == lline_first(ROW) + 2)
             sound_bell();                   /* 7 characters left in the line */
     }
+    input_active = 0;
     leave();
     return err;
 }

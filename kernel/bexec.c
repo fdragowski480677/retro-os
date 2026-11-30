@@ -13,6 +13,8 @@
 #include "kjmp.h"
 #include "memmap.h"
 #include "selftest.h"
+#include "diskmenu.h"
+#include "pack.h"
 #include "sound.h"
 #include "lib.h"
 
@@ -631,11 +633,9 @@ static void load_program(const uint8_t *spec, int len)
     trap_line = NO_TRAP;
 }
 
-static void st_enter(void)
+static void enter_file(const uint8_t *spec, int speclen)
 {
-    bstr_t s;
-    spec_of(&s);
-    open_7(vmem + s.addr, s.len, 4);
+    open_7(spec, speclen, 4);
     for (;;) {
         int len = 0, e = cio_get_record(7, inbuf, 120, &len);
         if (e == 136)
@@ -653,16 +653,18 @@ static void st_enter(void)
             line_store(vmem + bptr(LOMEM), toklen);
     }
     cio_close(7);
+}
+
+static void st_enter(void)
+{
+    bstr_t s;
+    spec_of(&s);
+    enter_file(vmem + s.addr, s.len);
     basic_throw(STOP_QUIET);
 }
 
-static void st_run(void)
+static void run_program(void)
 {
-    if (!at_end()) {
-        bstr_t s;
-        spec_of(&s);
-        load_program(vmem + s.addr, s.len);
-    }
     bmem_clr();
     trap_line = NO_TRAP;
     data_line = data_off = 0;
@@ -673,6 +675,38 @@ static void st_run(void)
     line_addr = first;
     stmt_off = 3;
     jumped = 1;
+}
+
+static void st_run(void)
+{
+    if (!at_end()) {
+        bstr_t s;
+        spec_of(&s);
+        load_program(vmem + s.addr, s.len);
+    }
+    run_program();
+}
+
+/* DOS: the disk menu if the boot disk has files, else (no DOS booted)
+ * the Self Test, like a 65XE without a disk drive. */
+static void st_dos(void)
+{
+    if (!pack_count())
+        selftest_run();
+    char name[20];
+    switch (disk_menu(name)) {
+    case MENU_RUN_BAS:
+        load_program((const uint8_t *)name, (int)strlen(name));
+        run_program();
+        return;
+    case MENU_ENTER_LST:
+        bmem_new();
+        enter_file((const uint8_t *)name, (int)strlen(name));
+        run_program();
+        return;
+    default:
+        basic_throw(STOP_QUIET);
+    }
 }
 
 static void position(void)
@@ -897,8 +931,10 @@ static void statement(uint8_t s)
         deg_mode = 0;
         vmem[RADFLG] = 0;
         break;
-    case S_BYE:
-    case S_DOS:                             /* no DOS booted: the Self Test */
+    case S_DOS:
+        st_dos();
+        break;
+    case S_BYE:                             /* XL/XE: BYE goes to the Self Test */
         selftest_run();
     default:
         basic_throw(E_GARBAGE);
