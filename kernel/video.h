@@ -26,11 +26,22 @@
 #define CR_PM0   134    /* COLPM0-3 (704-707), 134..137 */
 
 extern const uint8_t atari_palette[128][3];   /* generated: build/gen/palette.c */
+extern const uint8_t atari_palette256[256][3];
 
 void video_init(void);
 void video_set_reg(uint8_t index, uint8_t atari_color);
 void video_fill_border(void);                 /* everything outside the playfield */
 void video_span(int x, int y, const uint8_t *px, int n);   /* n pixels at (x,y) */
 void video_fill(int x, int y, int w, int h, uint8_t c);    /* playfield rectangle */
+
+/* While a 6502 program runs the picture is 384 x 240 Atari pixels (a
+ * wide playfield plus overscan) in all 256 Atari colours; pixels are
+ * Atari colour bytes. With VGA 320x200 the middle of it is shown. */
+#define MACH_PIC_W 384
+#define MACH_PIC_H 240
+void video_machine_begin(void);
+void video_machine_line(int y, const uint8_t *px);         /* MACH_PIC_W pixels */
+void video_machine_border(uint8_t color);                  /* outside the picture */
+void video_machine_end(void);                              /* back to BASIC's colours */
 
 #endif

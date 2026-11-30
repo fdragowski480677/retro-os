@@ -1,12 +1,14 @@
 # RETRO OS - build with the normal Linux gcc/binutils (no cross compiler needed).
 #
-#   make            build build/os.img (a bootable 1 MiB hard-disk image)
+#   make            build build/os.img (a bootable hard-disk image), with the
+#                   program files from games/ and samples/ as disk D1:
 #   make run        boot it in QEMU
 #   make run-sound  ... with the PC speaker routed to your sound card
 #   make debug      QEMU waits for gdb on :1234 (see README)
 #   make sim        build the host simulator (no QEMU needed)
 #   make shots      render screenshots of a few demo sessions into build/
-#   make test       floating point tests + BASIC session tests in the simulator
+#   make test       floating point tests + BASIC and 6502 machine tests in the simulator
+#   make cputest    the 6502 functional test (needs build/ext/6502_functional_test.bin)
 #   make clean
 
 CC      := gcc
@@ -33,7 +35,7 @@ KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
 # The simulator runs everything except the code that talks to real hardware.
 SIM_SRC := host/sim.c $(filter-out kernel/kmain.c kernel/idt.c kernel/timer.c,$(KERNEL_C)) $(GEN_C)
 
-.PHONY: all run run-sound debug sim sim-asan shots test fptest clean
+.PHONY: all run run-sound debug sim sim-asan shots test fptest cputest clean
 all: $(BUILD)/os.img
 
 # ---- generated sources ----------------------------------------------------
@@ -67,18 +69,21 @@ $(BUILD)/kernel.elf: $(KERNEL_OBJ) kernel/linker.ld
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
 
-# ---- boot sector: told how many 512-byte sectors the kernel needs ---------
-$(BUILD)/boot.bin: boot/boot.S boot/bootinfo.h $(BUILD)/kernel.bin
-	@sectors=$$(( ($$(stat -c %s $(BUILD)/kernel.bin) + 511) / 512 )); \
-	echo "  kernel: $$sectors sectors"; \
-	$(CC) -m32 -Iboot -DKERNEL_SECTORS=$$sectors -c boot/boot.S -o $(BUILD)/boot.o
-	$(LD) -m elf_i386 -Ttext 0x7C00 --oformat binary -e start -o $@ $(BUILD)/boot.o
-	@test $$(stat -c %s $@) -eq 512 || { echo "boot.bin is not 512 bytes"; exit 1; }
+# ---- sample programs (assembled with tools/asm6502.py) and the disk pack ---
+SAMPLE_SRC  := $(wildcard samples/*.asm)
+SAMPLE_BINS := $(patsubst samples/%.asm,$(BUILD)/samples/%.xex,$(SAMPLE_SRC))
+GAME_FILES  := $(filter-out games/README.txt,$(wildcard games/*))
 
-# ---- disk image: sector 0 = boot sector, sectors 1.. = kernel -------------
-$(BUILD)/os.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin
-	cat $^ > $@
-	truncate -s 1M $@
+$(BUILD)/samples/%.xex: samples/%.asm tools/asm6502.py
+	@mkdir -p $(@D)
+	$(PYTHON) tools/asm6502.py $< -o $@
+
+$(BUILD)/games.pak: tools/mkpack.py $(SAMPLE_BINS) $(GAME_FILES)
+	$(PYTHON) tools/mkpack.py -o $@ $(SAMPLE_BINS) $(GAME_FILES)
+
+# ---- disk image: boot sector, kernel (whole sectors), disk pack ------------
+$(BUILD)/os.img: tools/mkimage.sh boot/boot.S boot/bootinfo.h $(BUILD)/kernel.bin $(BUILD)/games.pak
+	sh tools/mkimage.sh $(BUILD)/kernel.bin $(BUILD)/games.pak $@
 
 # ---- running --------------------------------------------------------------
 run: $(BUILD)/os.img
@@ -107,6 +112,16 @@ $(BUILD)/fptest: host/fptest.c kernel/fp.c kernel/fp.h
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -Ikernel -o $@ host/fptest.c kernel/fp.c
 
+$(BUILD)/cputest: host/cputest.c kernel/cpu6502.c kernel/cpu6502.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O2 -g -Wall -Wextra -Ikernel -o $@ host/cputest.c kernel/cpu6502.c
+
+# Klaus Dormann's 6502 functional test (GPL, not part of RETRO OS): put
+# 6502_functional_test.bin from github.com/Klaus2m5/6502_65C02_functional_tests
+# (bin_files/) into build/ext/ first.
+cputest: $(BUILD)/cputest
+	$(BUILD)/cputest $(BUILD)/ext/6502_functional_test.bin 400 3469
+
 sim: $(BUILD)/sim
 
 sim-asan: $(BUILD)/sim-asan
@@ -122,6 +137,7 @@ shots: $(BUILD)/sim
 test: $(BUILD)/sim $(BUILD)/fptest
 	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim
+	sh host/mtest.sh $(BUILD)/sim
 
 clean:
 	rm -rf $(BUILD)

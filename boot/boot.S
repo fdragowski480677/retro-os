@@ -5,7 +5,9 @@
  * We:
  *   1. set up segments and a stack
  *   2. ask the BIOS how much memory there is (INT 15h, AX=E801h)
- *   3. load the kernel from disk to 0x10000 (INT 13h extended read)
+ *   3. load the kernel from disk to 0x10000 (INT 13h extended read), and
+ *      the disk pack after it (the program files of D1:) to 1 MiB, 32 KiB
+ *      at a time through a buffer at 0x70000 (INT 15h AH=87h block move)
  *   4. pick a screen: VESA 800x600 with 256 colours if the video card has
  *      it (the Atari picture is drawn 2x with a TV-like border), otherwise
  *      VGA mode 13h, 320x200
@@ -25,6 +27,9 @@
 
 #ifndef KERNEL_SECTORS
 #error "KERNEL_SECTORS must be defined by the Makefile"
+#endif
+#ifndef PACK_SECTORS
+#define PACK_SECTORS 0
 #endif
 
 #define KERNEL_SEG   0x1000       /* kernel is loaded to 0x1000:0000 = 0x10000 */
@@ -80,6 +85,38 @@ load_loop:
     add [dap_segment], ax
     test di, di
     jnz load_loop
+
+#if PACK_SECTORS > 0
+    /* --- the disk pack: PACK_SECTORS more, to 1 MiB ------------------ */
+    mov di, PACK_SECTORS
+pack_loop:
+    mov ax, CHUNK
+    cmp di, ax
+    jae 3f
+    mov ax, di
+3:  mov [dap_count], ax
+    mov word ptr [dap_segment], 0x7000
+    mov si, offset dap
+    mov dl, [boot_drive]
+    mov ah, 0x42
+    int 0x13
+    jc  boot_error
+    mov cx, [dap_count]
+    shl cx, 8                    /* sectors * 256 = words to move */
+    xor ax, ax
+    mov es, ax
+    mov si, offset move_gdt
+    mov ah, 0x87                 /* copy to extended memory */
+    int 0x15
+    jc  boot_error
+    movzx eax, word ptr [dap_count]
+    add [dap_lba], eax
+    sub di, ax
+    shl eax, 9
+    add [move_dst + 2], eax      /* destination base += bytes (stays < 16 MiB) */
+    test di, di
+    jnz pack_loop
+#endif
 
     /* --- video: VESA mode 0x103 = 800x600, 256 colours --------------- */
     mov ax, 0x4F01               /* get mode information into 0:VBEINFO_ADDR */
@@ -170,6 +207,19 @@ dap_count:   .word 0
 dap_offset:  .word 0
 dap_segment: .word 0
 dap_lba:     .quad 0
+
+#if PACK_SECTORS > 0
+move_gdt:                        /* for INT 15h AH=87h */
+    .quad 0, 0                   /* the BIOS uses these */
+    .word 0xFFFF, 0x0000         /* source: limit, base 0x070000 */
+    .byte 0x07, 0x93
+    .word 0
+move_dst:
+    .word 0xFFFF, 0x0000         /* destination: limit, base 0x100000 */
+    .byte 0x10, 0x93
+    .word 0
+    .quad 0, 0                   /* the BIOS uses these */
+#endif
 
 boot_drive:  .byte 0
 msg_error:   .asciz "BOOT ERROR"

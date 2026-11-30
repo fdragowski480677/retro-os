@@ -12,6 +12,7 @@
 #include "atari.h"
 #include "video.h"
 #include "lib.h"
+#include "machine.h"
 
 struct mode {
     uint8_t text;       /* 0 = bitmap, else ANTIC character mode 2/4/5/6/7 */
@@ -182,6 +183,8 @@ static void draw_window_cell(int row, int col)
 
 void display_write(uint16_t addr)
 {
+    if (machine_active)                     /* ANTIC draws the picture */
+        return;
     if (!d.dma)
         return;
     uint16_t off = (uint16_t)(addr - d.savmsc);
@@ -206,6 +209,8 @@ void display_write(uint16_t addr)
 
 void display_redraw(void)
 {
+    if (machine_active)                     /* ANTIC draws the picture */
+        return;
     d.dirty = 0;
     video_fill_border();
     if (!d.dma) {
@@ -223,6 +228,8 @@ void display_redraw(void)
 
 void display_colors(void)
 {
+    if (machine_active)                     /* ANTIC draws the picture */
+        return;
     uint8_t c[9];
     for (int i = 0; i < 9; i++) {
         c[i] = vmem[PCOLR0 + i];
@@ -249,6 +256,8 @@ void display_config(void)
 
 void display_service(void)
 {
+    if (machine_active)                     /* ANTIC draws the picture */
+        return;
     if (d.dirty)
         display_redraw();
 }

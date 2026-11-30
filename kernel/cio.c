@@ -7,6 +7,8 @@
 #include "screen.h"
 #include "sound.h"
 #include "lib.h"
+#include "machine.h"
+#include "pack.h"
 
 #define ERR_OPEN       129     /* IOCB already open */
 #define ERR_NODEV      130     /* nonexistent device */
@@ -25,6 +27,7 @@
 #define ICAX2(n)  (IOCB0 + 16 * (n) + 11)
 
 static uint8_t device[8];              /* 'E', 'S', ... or 0 = closed */
+static struct pack_file dfile[8];      /* D: files */
 
 /* The cassette: 64 KiB of "tape" that survives RESET and power-off/on. */
 static uint8_t tape[65536];
@@ -56,6 +59,8 @@ void cio_reset(void)
 /* "Press PLAY (and RECORD), then any key": one or two beeps. */
 static int tape_prompt(int beeps)
 {
+    if (machine_active)                     /* a 6502 program: the tape is ready */
+        return 0;
     for (int i = 0; i < beeps; i++) {
         sound_bell();
         delay_ms(400);
@@ -84,6 +89,16 @@ int cio_open(int n, uint8_t aux1, uint8_t aux2, const uint8_t *spec, int len)
     case 'K':
     case 'P':
         break;
+    case 'D': {                         /* the boot disk, read-only */
+        if (!pack_count())
+            return status(n, ERR_NODEV);
+        char name[16];
+        pack_spec_name(spec, len, name, sizeof name);
+        int st = pack_open(&dfile[n], name, aux1);
+        if (st != 1)
+            return status(n, st);
+        break;
+    }
     case 'C':
         if (aux1 & 8) {
             err = tape_prompt(2);
@@ -110,6 +125,7 @@ int cio_close(int n)
     if (n < 0 || n > 7)
         return ERR_BADIOCB;
     device[n] = 0;
+    dfile[n].open = 0;
     vmem[ICHID(n)] = 0xFF;
     return status(n, 0);
 }
@@ -150,6 +166,10 @@ int cio_get(int n, uint8_t *c)
     case 'E': return status(n, e_get_byte(c));
     case 'S': return status(n, s_get(c));
     case 'K': return status(n, k_get(c));
+    case 'D': {
+        int st = pack_getc(&dfile[n], c);
+        return status(n, st == 1 ? 0 : st);
+    }
     case 'C':
         if (tape_pos >= tape_len)
             return status(n, ERR_EOF);
