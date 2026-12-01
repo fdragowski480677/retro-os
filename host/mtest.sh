@@ -15,6 +15,7 @@ asm input.asm   INPUT.XEX
 asm gfx.asm     GFX.XEX
 asm cycles.asm  CYCLES.XEX
 asm pixels.asm  PIXELS.XEX
+asm pause.asm   PAUSE.XEX
 asm boot.asm    BOOT.ATR atr
 asm cart.asm    CART.CAR car
 asm xegs.asm    xegs.rom raw
@@ -29,7 +30,7 @@ open('build/mt/LISTING.LST', 'wb').write(b'10 PRINT "LISTING RAN"\x9b20 END\x9b'
 EOF
 python3 tools/mkpack.py -o $D/test.pak $D/SYSTEST.XEX $D/HELLO.XEX $D/INPUT.XEX $D/GFX.XEX \
     $D/BOOT.ATR $D/CART.CAR $D/XEGS.CAR $D/LISTING.LST >/dev/null || exit 1
-python3 tools/mkpack.py -o $D/cycles.pak $D/CYCLES.XEX $D/PIXELS.XEX >/dev/null || exit 1
+python3 tools/mkpack.py -o $D/cycles.pak $D/CYCLES.XEX $D/PAUSE.XEX $D/PIXELS.XEX >/dev/null || exit 1
 export RETRO_PACK=$D/test.pak
 # the menu: A BOOT.ATR  B CART.CAR  C GFX.XEX  D HELLO.XEX  E INPUT.XEX
 #           F LISTING.LST  G SYSTEST.XEX  H XEGS.CAR
@@ -75,12 +76,16 @@ RETRO_PACK=$D/cycles.pak
 check 'DOS{RET}A{WAIT 300}'                        'CYCLES 30 OK, 00 BAD'
 check 'DOS{RET}A{WAIT 300}'                        'OS RUNS IN RAM'
 
+# C code that waits: the OS's interrupts and RESET go on
+check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{CTRL-1}{WAIT 20}' 'STOPPED'
+check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{RESET}{WAIT 30}'  'LETTER: RUN IT'
+
 # pixels: colour clock (.5 = its right half), scan line, Atari colour
 pixels() {
     run "$1" || { fail=$((fail+1)); return; }
     if python3 host/mpixels.py "$OUT.png" build/gen/palette.c; then pass=$((pass+1)); else fail=$((fail+1)); fi
 }
-pixels 'DOS{RET}B{WAIT 20}' <<'LIST'
+pixels 'DOS{RET}C{WAIT 20}' <<'LIST'
 # COLBK written in cycle 66 counts from colour clock 133
 132 36 56    133 36 C8
 # mode E, players over playfields (PRIOR 1)
