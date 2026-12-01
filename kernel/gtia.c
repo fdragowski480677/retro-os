@@ -41,7 +41,8 @@ static struct object {
 static int drawn;                   /* the line is drawn up to this cc */
 static int window, delay;           /* DMACTL width, HSCROL bit 0 */
 static int hires_on;                /* the flip-flop for hi-res pixels */
-static uint16_t out[SCR_W / 2];     /* the picture, two hi-res pixels per entry */
+/* the line's picture, two hi-res pixels per entry */
+static uint16_t out[SCR_W / 2] __attribute__((aligned(4)));
 
 /* ---- colours --------------------------------------------------------------- */
 

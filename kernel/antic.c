@@ -227,6 +227,13 @@ static void make_tables(void)
         bits[v] = (uint32_t)(v >> 3 | (v >> 2 & 1) << 8 | (v >> 1 & 1) << 16) | (uint32_t)(v & 1) << 24;
 }
 
+static void clear_playfield(void)
+{
+    four *p = (four *)playfield.code;
+    for (unsigned i = 0; i < sizeof playfield.code / 4; i++)
+        p[i] = 0;
+}
+
 /* Codes are ORed in: so does the shift register if a byte comes too early. */
 static void show_bitmap(int x, uint8_t v)
 {
@@ -327,7 +334,7 @@ static uint16_t msc_next(void)          /* the counter wraps inside a 4K block *
  * No DMA is involved, so it is all done as soon as the pattern is known. */
 static void replay_bitmap(void)
 {
-    memset(playfield.code, 0, sizeof playfield.code);
+    clear_playfield();
     buf_pos = 0;
     for (int x = 8; x < LINE_CYCLES; x++)
         if (pat->use[x] & T_BITMAP) {
@@ -587,7 +594,7 @@ static int line_start(void)
     L.row = (L.row + 1) & 15;
     L.end_known = 0;
     playfield.visible = L.active;
-    memset(playfield.code, 0, sizeof playfield.code);
+    clear_playfield();
     buf_pos = 0;
     pm_wait = (gtia_gractl & 3) != 0;
 

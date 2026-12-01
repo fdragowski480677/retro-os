@@ -33,7 +33,7 @@ extern struct playfield {
     uint8_t unblanked;                  /* a blank line that ANTIC fails to blank */
     uint8_t hires;
     uint8_t scrolled;                   /* HSCROL bit 0 delays the picture */
-    uint8_t code[8 + 228 + 36];
+    uint8_t code[8 + 228 + 36] __attribute__((aligned(4)));
 } playfield;
 
 #endif
