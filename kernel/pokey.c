@@ -7,13 +7,14 @@
 #include "pokeypoly.h"
 #include "pokeytim.h"
 #include "sound.h"
+#include "io.h"
 #include "lib.h"
 
 uint8_t pokey_irqst = 0xFF, pokey_irqen, pokey_kbcode = 0xFF;
 static struct pokeytim tim;
 static struct poly poly;
 static uint8_t audctl, skctl;
-static int vkey_frames;                 /* a delivered key counts as held */
+static uint8_t sk_err = 0xE0;           /* SKSTAT bits 5-7: 0 = error */
 
 /* ---- interrupts ----------------------------------------------------------- */
 
@@ -72,8 +73,6 @@ static struct {
     uint8_t phase;
     uint8_t held;               /* timers 3 and 4 wait for a start bit */
 } in;
-
-static uint8_t sk_err = 0xE0;   /* SKSTAT bits 5-7: 0 = error */
 
 /* The input line: what a device is sending (a frame of 10 bits, sent from
  * `start` on), otherwise `level`. */
@@ -325,10 +324,375 @@ unsigned pokey_serial_in_time(void)
     return in_timer() < 0 ? 0 : 2 * ptim_period(&tim, in_timer());
 }
 
+/* ---- keyboard ---------------------------------------------------------------
+ *
+ * One of the 64 keys is looked at per pulse of the 15 kHz clock. A key is
+ * down when it was seen in two scans running, with no other key down, and
+ * up again when it was missing in two. CONTROL, SHIFT and BREAK are looked
+ * at together with keys $00, $10 and $30. While nothing is pressed nothing
+ * can happen, so the scan sleeps and only the counter is worked out. */
+
+#define LINE       114
+#define KEY_DELAY  5                    /* from the clock pulse to the interrupt */
+#define FRAME      312                  /* scan lines */
+
+enum { K_UP, K_PRESSED, K_DOWN, K_RELEASED };
+
+static volatile struct {                /* the PC's keys, set by its interrupt */
+    int8_t code, fresh;                 /* -1 = none; fresh: pressed since last frame */
+    uint8_t shift, ctrl;
+} pc = { .code = -1, .fresh = -1 };
+
+static struct {                         /* the switches POKEY sees */
+    int8_t code;
+    uint8_t shift, ctrl;
+    uint16_t brk;                       /* BREAK: lines until it is released */
+} keys;
+
+static struct {
+    uint8_t state, compare;
+    uint8_t shift, ctrl, brk;           /* latched */
+    uint32_t zero;                      /* a pulse that looked at key 0 */
+    uint8_t on, awake;
+} scan;
+
+static struct {                         /* keys to be typed */
+    uint8_t q[16], n;
+    uint8_t last, pressed;
+    uint16_t lines;                     /* to hold it at most */
+    uint32_t released;
+} typing;
+
+static void key_event(void);
+
+static void scan_wake(void)
+{
+    if (!scan.on || scan.awake)
+        return;
+    scan.awake = 1;
+    uint32_t p = ptim_pulse15(&tim, mach_clock + 1 - KEY_DELAY);
+    mach_schedule(EV_KEYSCAN, p + KEY_DELAY, key_event);
+}
+
+static void scan_enable(int on)
+{
+    if (on && !scan.on) {
+        scan.on = 1;
+        scan.zero = ptim_pulse15(&tim, mach_clock + 1);
+        scan_wake();
+    } else if (!on && scan.on) {
+        scan.on = scan.awake = 0;
+        scan.state = K_UP;
+        mach_cancel(EV_KEYSCAN);
+    }
+}
+
+static int key_is_down(int c)
+{
+    if (keys.code < 0)
+        return 0;
+    /* CONTROL, SHIFT and a key in one of their rows: three corners of a
+     * rectangle in the matrix, so the fourth looks pressed too */
+    if (keys.shift && keys.ctrl && !(keys.code & 0x28) && c == (keys.code ^ 0x10))
+        return 1;
+    return c == keys.code;
+}
+
+static void key_found(int c)
+{
+    if (!(pokey_irqst & IRQ_KEY))
+        sk_err &= (uint8_t)~0x40;       /* overrun */
+    pokey_kbcode = (uint8_t)(c | scan.shift << 6 | scan.ctrl << 7);
+    raise(IRQ_KEY);
+}
+
+static void scan_key(int c)
+{
+    int down = key_is_down(c), same = c == scan.compare || !(skctl & 1);
+    if (c == 0x00)
+        scan.ctrl = keys.ctrl;
+    if (c == 0x10)
+        scan.shift = keys.shift;
+    if (c == 0x30) {
+        if (keys.brk && !scan.brk)
+            raise(IRQ_BREAK);
+        scan.brk = keys.brk != 0;
+    }
+    switch (scan.state) {
+    case K_UP:
+        if (down) {
+            scan.compare = (uint8_t)c;
+            scan.state = K_PRESSED;
+        }
+        break;
+    case K_PRESSED:
+        if (same && down) {
+            scan.state = K_DOWN;
+            key_found(c);
+        } else if (same || down)
+            scan.state = K_UP;
+        break;
+    case K_DOWN:
+        if (same && !down)
+            scan.state = K_RELEASED;
+        break;
+    case K_RELEASED:
+        if (same)
+            scan.state = down ? K_DOWN : K_UP;
+        break;
+    }
+}
+
+/* Type the queued keys, one line at a time: press, wait until the scan has
+ * got it, hold it for two frames (less if more keys are waiting), release,
+ * wait until the scan has noticed. The same key again has to wait for the
+ * OS to be done with its own debouncing. */
+static void type_step(void)
+{
+    if (typing.pressed) {
+        if (typing.lines) {
+            typing.lines--;
+            if (scan.state != K_DOWN || !typing.n)
+                return;                 /* not found yet, or no hurry */
+        } else if (kbd_key_down() && !typing.n)
+            return;                     /* the PC's key is still down */
+        typing.pressed = 0;
+        typing.released = mach_clock;
+        keys.code = -1;
+        keys.shift = keys.ctrl = 0;
+    } else if (typing.n && scan.state == K_UP) {
+        if (typing.q[0] == typing.last && mach_clock - typing.released < 4 * FRAME * LINE)
+            return;
+        typing.last = typing.q[0];
+        typing.n--;
+        for (int i = 0; i < typing.n; i++)
+            typing.q[i] = typing.q[i + 1];
+        typing.pressed = 1;
+        typing.lines = 2 * FRAME;
+        keys.code = (int8_t)(typing.last & 0x3F);
+        keys.shift = typing.last >> 6 & 1;
+        keys.ctrl = typing.last >> 7;
+    }
+}
+
+static void key_event(void)
+{
+    uint32_t n = (mach_clock - KEY_DELAY - scan.zero) / LINE;
+    scan.zero += n / 64 * 64 * LINE;
+    type_step();
+    scan_key((int)(n % 64));
+    if (keys.brk)
+        keys.brk--;
+    if (keys.code >= 0 || keys.brk || scan.brk || scan.state != K_UP || typing.n || typing.pressed
+        || scan.shift != keys.shift || scan.ctrl != keys.ctrl)
+        mach_schedule(EV_KEYSCAN, scan.zero + (n % 64 + 1) * LINE + KEY_DELAY, key_event);
+    else
+        scan.awake = 0;
+}
+
+void pokey_key(int code)
+{
+    if (typing.n < sizeof typing.q)
+        typing.q[typing.n++] = (uint8_t)code;
+    scan_wake();
+}
+
+int pokey_key_pending(void)
+{
+    return typing.n;
+}
+
+/* Called by the PC's keyboard interrupt: only note it down. */
+void pokey_key_set(int code6_or_minus1, int shift, int ctrl)
+{
+    if (code6_or_minus1 >= 0 && code6_or_minus1 != pc.code)
+        pc.fresh = (int8_t)(code6_or_minus1 & 0x3F);
+    pc.code = (int8_t)(code6_or_minus1 < 0 ? -1 : code6_or_minus1 & 0x3F);
+    pc.shift = shift != 0;
+    pc.ctrl = ctrl != 0;
+}
+
+void pokey_break(void)
+{
+    keys.brk = 2 * 64;
+    scan_wake();
+}
+
+/* The PC's keys reach the switches here, so each state lasts for a frame,
+ * long enough for the scan. A key that came and went is held for one. */
+static void read_pc_keys(void)
+{
+    uint32_t flags = irq_save();
+    int code = pc.code;
+    if (pc.fresh >= 0) {
+        if (pc.fresh == keys.code)
+            code = -1;                  /* pressed again: let it be released first */
+        else {
+            code = pc.fresh;
+            pc.fresh = -1;
+        }
+    }
+    if (!typing.pressed && !typing.n) {
+        keys.code = (int8_t)code;
+        keys.shift = pc.shift || kbd_shift();
+        keys.ctrl = pc.ctrl;
+    }
+    irq_restore(flags);
+    if (keys.code >= 0 || keys.shift != scan.shift || keys.ctrl != scan.ctrl)
+        scan_wake();
+}
+
+/* ---- paddles ----------------------------------------------------------------
+ *
+ * POTGO lets the paddles charge their capacitors, and a counter run. When a
+ * capacitor has reached the threshold its POT register keeps the count. The
+ * counter moves with the 15 kHz clock, or with every cycle (SKCTL bit 2),
+ * and gives up at 228. A register read while it counts returns the AND of
+ * the old and the new count. All is worked out when somebody looks. */
+
+#define POT_NEVER 228
+#define POT_DELAY 2                     /* from the clock pulse to the count */
+
+static struct {
+    int value[8];                       /* where the paddles are */
+    uint32_t full[8];                   /* when the capacitor reaches the threshold */
+    uint8_t pot[8], busy, never;        /* busy: ALLPOT */
+    uint8_t running, charged;           /* charged: they are filling since `start` */
+    uint32_t start;
+    uint32_t count, t;                  /* the count in cycle t */
+} pots = { .value = { POT_NEVER, POT_NEVER, POT_NEVER, POT_NEVER,
+                      POT_NEVER, POT_NEVER, POT_NEVER, POT_NEVER } };
+
+static int pot_fast(void) { return skctl & 4; }
+
+/* increments in the cycles after t0, up to t1 */
+static uint32_t pot_steps(uint32_t t0, uint32_t t1)
+{
+    if (pot_fast())
+        return (int32_t)(t1 - t0) > 0 ? t1 - t0 : 0;
+    if (!(skctl & 3))
+        return 0;
+    uint32_t first = ptim_pulse15(&tim, t0 + 1 - POT_DELAY) + POT_DELAY;
+    return (int32_t)(t1 - first) >= 0 ? (t1 - first) / LINE + 1 : 0;
+}
+
+static uint32_t pot_count(uint32_t t)
+{
+    return pots.count + pot_steps(pots.t, t);
+}
+
+static void pot_sync(void)
+{
+    if (!pots.running)
+        return;
+    /* the counter notices one cycle late that it has reached 228 */
+    uint32_t now = mach_clock, n = pot_count(now - 2);
+    int over = n >= POT_NEVER && (int32_t)(now - 2 - pots.t) >= 0;
+    for (int i = 0; i < 8; i++) {
+        uint32_t f = pots.full[i];
+        if (!(pots.busy >> i & 1))
+            continue;
+        uint32_t c = !(pots.never >> i & 1) && (int32_t)(now - f) >= 0 ? pot_count(f) : POT_NEVER + 1;
+        if (c <= POT_NEVER) {
+            pots.pot[i] = (uint8_t)c;
+            pots.busy &= (uint8_t)~(1 << i);
+        } else if (over)
+            pots.pot[i] = pot_fast() ? POT_NEVER + 1 : POT_NEVER;
+    }
+    if (over) {
+        pots.busy = pots.running = 0;
+        pots.charged = pot_fast() != 0;     /* otherwise emptied again */
+    }
+}
+
+/* the capacitors are empty and begin to fill */
+static void pot_charge(uint32_t first, int first_count)
+{
+    pots.never = 0;
+    for (int i = 0; i < 8; i++) {
+        if (pots.value[i] >= POT_NEVER)
+            pots.never |= (uint8_t)(1 << i);
+        /* half a line after the count has got there */
+        pots.full[i] = first + (uint32_t)((pots.value[i] - first_count) * LINE + LINE / 2);
+        if ((int32_t)(pots.full[i] - mach_clock) <= 0)
+            pots.full[i] = mach_clock + 1;
+    }
+    pots.charged = 1;
+    pots.start = mach_clock;
+}
+
+static void potgo(void)
+{
+    uint32_t now = mach_clock;
+    pot_sync();
+    if (!pots.charged && !pot_fast() && (skctl & 3))
+        pot_charge(ptim_pulse15(&tim, now + 2 - POT_DELAY) + POT_DELAY, 1);
+    else if (!pots.charged)
+        pot_charge(now, 0);
+    pots.busy = 0;
+    for (int i = 0; i < 8; i++)
+        if ((pots.never >> i & 1) || (int32_t)(now - pots.full[i]) < 0) {
+            pots.busy |= (uint8_t)(1 << i);
+            pots.pot[i] = 0;
+        }
+    pots.running = 1;
+    pots.count = 0;
+    pots.t = now + 1;
+}
+
+static uint8_t pot_read(int i)
+{
+    pot_sync();
+    if (!(pots.busy >> i & 1))
+        return pots.pot[i];
+    uint32_t n = pot_count(mach_clock), before = pot_count(mach_clock - 1);
+    return (uint8_t)(n & before);
+}
+
+void pokey_set_pot(int n, int value)
+{
+    if (n >= 0 && n < 8 && value >= 0)
+        pots.value[n] = value;
+}
+
+/* SKCTL changes: count up to here with the old clock */
+static void pot_mode(uint8_t v)
+{
+    pot_sync();
+    if (pots.running && (int32_t)(mach_clock - pots.t) > 0) {
+        pots.count = pot_count(mach_clock);
+        pots.t = mach_clock;
+    }
+    if (!pots.running) {                /* only the slow mode empties the capacitors */
+        if (!(v & 4))
+            pots.charged = 0;
+        else if (!pots.charged)
+            pot_charge(mach_clock, 0);
+    }
+}
+
+/* ---- once per frame --------------------------------------------------------- */
+
+void pokey_frame(void)
+{
+    read_pc_keys();
+    timer_event();
+    if (mach_clock - poly.t > 1u << 30)
+        poly_sync();                    /* before the clock has gone round */
+    if (mach_clock - scan.zero > 1u << 30 && mach_clock - scan.zero < 1u << 31)
+        scan.zero += (1u << 30) / (64 * LINE) * (64 * LINE);
+    if (pots.charged && mach_clock - pots.start > 1u << 30)
+        for (int i = 0; i < 8; i++)
+            pots.full[i] = mach_clock;      /* they have been full for a long time */
+}
+
+/* ---- registers ------------------------------------------------------------ */
+
 static void skctl_write(uint8_t v)
 {
     sync();
     poly_sync();
+    pot_mode(v);
     skctl = v;
     if (!(v & 0x70)) {                  /* external clock: both dividers reset */
         out.phase = in.phase = 0;
@@ -345,17 +709,16 @@ static void skctl_write(uint8_t v)
     if (v & 0x80)
         out.spoilt = 1;
     ptim_write(&tim, 15, v, mach_clock);
+    scan_enable(v & 2);
     update_hold();
     schedule();
 }
-
-/* ---- registers ------------------------------------------------------------ */
 
 /* The chip has no reset line: this is the state it has after power-on and
  * the OS's first writes. */
 void pokey_reset(void)
 {
-    static const int ev[] = { EV_TIMER1, EV_TIMER2, EV_TIMER4, EV_SEROUT, EV_SERIN, EV_POKEY };
+    static const int ev[] = { EV_TIMER1, EV_TIMER2, EV_TIMER4, EV_SEROUT, EV_SERIN, EV_POKEY, EV_KEYSCAN };
     for (unsigned i = 0; i < sizeof ev / sizeof ev[0]; i++)
         mach_cancel(ev[i]);
     tim.tick = timer_tick;
@@ -372,8 +735,15 @@ void pokey_reset(void)
     irq_update();
     for (int r = 0; r < 9; r++)
         sound_poke(r, 0);
-    vkey_frames = 0;
-    audctl = 0;
+    memset(&keys, 0, sizeof keys);
+    memset(&scan, 0, sizeof scan);
+    memset(&typing, 0, sizeof typing);
+    keys.code = -1;
+    typing.last = 0xFF;
+    pots.running = pots.busy = pots.charged = 0;
+    for (int i = 0; i < 8; i++)
+        pots.pot[i] = POT_NEVER;
+    skctl = audctl = 0;
     poly.v = POLY_INIT;
     poly.t = mach_clock;
     skctl_write(3);
@@ -401,6 +771,9 @@ void pokey_write(int r, uint8_t v)
     case 0xA:                               /* SKRES */
         sk_err = 0xE0;
         break;
+    case 0xB:
+        potgo();
+        break;
     case 0xD:                               /* SEROUT */
         out.serout = v;
         if (skctl & 3) {
@@ -426,38 +799,17 @@ uint8_t pokey_read(int r)
 {
     switch (r) {
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
-        return 228;                         /* paddles at rest */
-    case 8:   return 0;
+        return pot_read(r);
+    case 8:
+        pot_sync();
+        return pots.busy;
     case 9:   return pokey_kbcode;
     case 0xA: return pokey_random();
     case 0xD: return in.serin;
     case 0xE: return pokey_irqst;
-    case 0xF: {
-        uint8_t s = (uint8_t)(sk_err | 0x0D | line_level() << 4 | (in.bits ? 0 : 2));
-        if (kbd_key_down() || vkey_frames) s &= (uint8_t)~0x04;
-        if (kbd_shift())                   s &= (uint8_t)~0x08;
-        return s;
-    }
+    case 0xF:                               /* SKSTAT: 0 = yes */
+        return (uint8_t)(sk_err | line_level() << 4 | !scan.shift << 3
+                         | (scan.state < K_DOWN) << 2 | !in.bits << 1 | 1);
     default:  return 0xFF;
     }
-}
-
-/* ---- keyboard --------------------------------------------------------------- */
-
-void pokey_key(int code)
-{
-    pokey_kbcode = (uint8_t)code;
-    vkey_frames = 3;
-    raise(IRQ_KEY);
-}
-
-void pokey_break(void) { raise(IRQ_BREAK); }
-
-void pokey_frame(void)
-{
-    if (vkey_frames)
-        vkey_frames--;
-    timer_event();
-    if (mach_clock - poly.t > 1u << 30)
-        poly_sync();                    /* before the clock has gone round */
 }
