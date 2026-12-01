@@ -43,12 +43,25 @@ void cpu_irq(int source, int asserted)
 }
 
 void sound_poke(int reg, uint8_t v) { (void)reg; (void)v; }
+
+static int sent_n, sent_byte[16], sent_bit[16];
+static uint32_t sent_at[16];
+void sio_byte_out(uint8_t byte, unsigned cycles_per_bit)
+{
+    sent_at[sent_n & 15] = mach_clock;
+    sent_byte[sent_n & 15] = byte;
+    sent_bit[sent_n++ & 15] = (int)cycles_per_bit;
+}
 int kbd_key_down(void) { return 0; }
 int kbd_shift(void) { return 0; }
 
 /* go to cycle t: everything due at its start has happened */
 static void at(uint32_t t)
 {
+    if ((int32_t)(t - mach_clock) < 0) {
+        printf("the test goes back in time\n");
+        exit(1);
+    }
     while (mach_clock != t) {
         mach_clock++;
         for (int again = 1; again; ) {
@@ -597,6 +610,379 @@ static void test_poly(void)
     expect(q.v == r.v, "9 bit counter: long gap");
 }
 
+/* ---- serial port ---------------------------------------------------------- */
+
+#define SEROC 0x08
+#define SEROR 0x10
+#define SIN   0x20
+
+/* the output line at T + t */
+static int line_at(int t) { at(T + (uint32_t)t); return pokey_serial_out(); }
+
+static void test_serial_out(void)
+{
+    /* joined timers 1+2, 228 cycles, as the transmit clock; first edge after
+     * STIMER: the shift register loads at +234, not before */
+    fresh();
+    sent_n = 0;
+    wr(-100, AUDCTL, 0x78); wr(-99, AUDF1, 228 - 7); wr(-98, AUDF2, 0);
+    wr(0, STIMER, 0); wr(6, SKCTL, 0); wr(12, SKCTL, 0x63); wr(16, SEROUT, 0x4F);
+    wr(20, IRQEN, SEROR);
+    expect(!(rd(233, IRQST) & SEROC), "shift register loaded too early");
+    expect(rd(233, IRQST) & SEROR, "SEROR too early");
+    expect(rd(234, IRQST) & SEROC, "shift register loaded too late");
+    expect(!(rd(234, IRQST) & SEROR) && irq_line, "SEROR comes with the load");
+    wr(240, IRQEN, 0);
+    expect(!irq_line, "SEROR acknowledged");
+    int frame = 0x4F << 1 | 0x200, ok = 1;
+    for (int c = 241; c < 234 + 4560; c++)
+        ok &= line_at(c) == (frame >> ((c - 234) / 456) & 1);
+    expect(ok, "the output line shows start bit, data and stop bit");
+    expect(sent_n == 0, "the byte is out before its stop bit");
+    expect(!(rd(234 + 4560, IRQST) & SEROC), "SEROC when the stop bit has been sent");
+    expect(sent_n == 1 && sent_byte[0] == 0x4F && sent_bit[0] == 456 && sent_at[0] == T + 4794,
+           "sio_byte_out: %d times, %02X, %d cycles per bit", sent_n, sent_byte[0], sent_bit[0]);
+    expect(line_at(5000) == 1, "idle line");
+    expect(pokey_serial_out_time() == 456, "pokey_serial_out_time %u", pokey_serial_out_time());
+
+    /* three bytes in a row: SEROUT is refilled while the last one is sent */
+    fresh();
+    sent_n = 0;
+    wr(-100, AUDCTL, 0x28); wr(-99, AUDF3, 0x28);
+    wr(0, STIMER, 0); wr(4, SKCTL, 0); wr(8, SKCTL, 0x23); wr(10, SEROUT, 0x31); wr(11, IRQEN, SEROR);
+    int load = 0x28 + 11 + 2;               /* first tick, two cycles later */
+    irq_at("SEROR, byte 1", SEROR, load);
+    ack(load + 10, SEROR);
+    wr(load + 20, SEROUT, 0x55);
+    irq_at("SEROR, byte 2", SEROR, load + 940);
+    ack(load + 950, SEROR);
+    wr(load + 960, SEROUT, 0xAA);
+    wr(load + 970, SEROUT, 0xFE);           /* replaces it: not loaded yet */
+    for (int c = load + 971; c < load + 1880; c += 7)
+        expect(rd(c, IRQST) & SEROC, "SEROC between two bytes");
+    irq_at("SEROR, byte 3", SEROR, load + 1880);
+    expect(rd(load + 2819, IRQST) & SEROC, "SEROC early");
+    expect(!(rd(load + 2820, IRQST) & SEROC), "SEROC after the last byte");
+    expect(sent_n == 3 && sent_byte[0] == 0x31 && sent_byte[1] == 0x55 && sent_byte[2] == 0xFE
+           && sent_bit[2] == 94 && sent_at[1] == T + (uint32_t)load + 1880, "three bytes (%d: %02X %02X %02X)",
+           sent_n, sent_byte[0], sent_byte[1], sent_byte[2]);
+    /* SEROC is level-triggered, whatever IRQEN says, and interrupts at once */
+    wr(load + 2825, IRQEN, 0);
+    expect(!irq_line, "SEROC is not enabled");
+    wr(load + 2830, IRQEN, SEROC);
+    expect(irq_line, "enabling SEROC while idle");
+    wr(load + 2834, IRQEN, 0);
+    expect(!irq_line && !(pokey_read(IRQST) & SEROC), "SEROC stays in IRQST when disabled");
+    expect(events < 100000, "events");
+
+    /* the shift register sleeps when idle, and keeps the clock's phase */
+    events = 0;
+    at(T + 1000000);
+    expect(events == 0, "%lu events of an idle serial port", events);
+    int next = load;
+    while (next <= (int)(mach_clock - T))
+        next += 94;
+    pokey_write(SEROUT, 1);
+    pokey_write(IRQEN, SEROR);
+    irq_at("loaded at the next rising edge", SEROR, next);
+
+    /* external clock: never loaded */
+    fresh();
+    wr(-100, SKCTL, 0); wr(-90, SKCTL, 3); wr(-80, IRQEN, SEROR);
+    wr(0, SEROUT, 0x12);
+    expect(rd(70000, IRQST) == 0xF7, "external clock: IRQST %02X", pokey_read(IRQST));
+    expect(pokey_serial_out_time() == 0, "external clock has no bit time");
+
+    /* init mode: the byte being sent and the one waiting are lost, the line stays */
+    fresh();
+    sent_n = 0;
+    wr(-100, AUDCTL, 0x28); wr(-99, AUDF3, 0x28);
+    wr(0, STIMER, 0); wr(4, SKCTL, 0); wr(8, SKCTL, 0x23); wr(10, SEROUT, 0x00);
+    expect(rd(100, IRQST) & SEROC, "sending");
+    wr(120, SEROUT, 0x77);
+    expect(line_at(200) == 0, "sending a 0");
+    wr(200, SKCTL, 0);
+    expect(!(pokey_read(IRQST) & SEROC), "init mode ends the transmission");
+    expect(pokey_serial_out() == 0, "init mode leaves the output line alone");
+    wr(210, SEROUT, 0x66);
+    wr(220, SKCTL, 0x23);
+    at(T + 5000);
+    expect(sent_n == 0 && !(pokey_read(IRQST) & SEROC), "nothing is sent after init mode");
+    /* force break */
+    wr(5000, SEROUT, 0xFF);
+    wr(5300, SKCTL, 0xA3);
+    expect(pokey_serial_out() == 0, "force break");
+    wr(5400, SKCTL, 0x23);
+    expect(pokey_serial_out() == 1, "force break ends");
+    at(T + 8000);
+    expect(sent_n == 0, "a byte with a break in it is not a byte");
+    wr(8000, SEROUT, 0x21);
+    at(T + 10000);
+    expect(sent_n == 1 && sent_byte[0] == 0x21, "the next byte is good again");
+
+    /* the clocking modes: time between two loads is 10 bits */
+    static const struct { int skctl, audctl, f1, f2, f3, f4, bit; } m[] = {
+        { 0x23, 0x78, 221, 0, 193, 1, 912 }, { 0x63, 0x78, 221, 0, 193, 1, 456 },
+        { 0x23, 0x01, 0, 1, 0, 3, 912 },     { 0x63, 0x01, 0, 1, 0, 3, 456 },
+        { 0x43, 0x01, 0, 1, 0, 3, 912 },     { 0x63, 0x00, 0, 99, 0, 0, 5600 },
+    };
+    for (unsigned k = 0; k < sizeof m / sizeof m[0]; k++) {
+        fresh();
+        sent_n = 0;
+        wr(-100, SKCTL, 0); wr(-99, AUDCTL, m[k].audctl);
+        wr(-98, AUDF1, m[k].f1); wr(-97, AUDF2, m[k].f2); wr(-96, AUDF3, m[k].f3); wr(-95, AUDF4, m[k].f4);
+        wr(0, SKCTL, m[k].skctl); wr(4, STIMER, 0); wr(8, SEROUT, 1); wr(12, IRQEN, SEROR);
+        int t = 13;
+        while (rd(t, IRQST) & SEROR) t++;
+        int first = t;
+        ack(t + 1, SEROR);
+        wr(t + 5, SEROUT, 2);
+        t += 6;
+        while (rd(t, IRQST) & SEROR) t++;
+        expect(t - first == 10 * m[k].bit, "clocking mode %02X: %d cycles per bit, not %d",
+               m[k].skctl, (t - first) / 10, m[k].bit);
+        expect((int)pokey_serial_out_time() == m[k].bit, "pokey_serial_out_time %u", pokey_serial_out_time());
+        expect(sent_n == 1 && sent_bit[0] == m[k].bit, "bit time told to the device: %d", sent_bit[0]);
+    }
+}
+
+static void receiver(int skctl)             /* 19200 baud: 94 cycles per bit */
+{
+    fresh();
+    wr(-200, AUDCTL, 0x28); wr(-199, AUDF3, 0x28); wr(-198, AUDF4, 0);
+    wr(-197, SKCTL, 0); wr(-190, SKCTL, skctl); wr(-180, IRQEN, SIN);
+    pokey_write(SKRES, 0);
+    at(T);
+}
+
+static int receive(int byte, unsigned bit)
+{
+    receiver(0x13);
+    pokey_serial_in((uint8_t)byte, bit);
+    at(T + 1500);
+    return (pokey_read(SKSTAT) & 0xE0) == 0xE0 && !(pokey_read(IRQST) & SIN) ? pokey_read(SERIN) : -1;
+}
+
+static void test_serial_in(void)
+{
+    receiver(0x13);
+    expect(pokey_serial_in_time() == 94, "pokey_serial_in_time %u", pokey_serial_in_time());
+    pokey_serial_in(0x43, 94);
+    int frame = 0x43 << 1 | 0x200, ok = 1;
+    for (int c = 1; c < 940; c++)
+        ok &= (rd(c, SKSTAT) >> 4 & 1) == (frame >> (c / 94) & 1);
+    expect(ok, "SKSTAT bit 4 shows the input line");
+    /* the first half bit starts with the start bit: 51 cycles, then 47 each */
+    receiver(0x13);
+    pokey_serial_in(0x43, 94);
+    expect(rd(52, SKSTAT) & 2, "busy too early");
+    expect(!(rd(53, SKSTAT) & 2), "busy in the middle of the start bit");
+    expect(!(rd(898, SKSTAT) & 2), "busy until the stop bit");
+    expect(pokey_read(IRQST) & SIN, "SERIN too early");
+    irq_at("SERIN", SIN, 899);
+    expect(pokey_read(SERIN) == 0x43, "received %02X", pokey_read(SERIN));
+    expect(rd(899, SKSTAT) & 2, "not busy after the stop bit");
+    expect((pokey_read(SKSTAT) & 0xE0) == 0xE0, "no error");
+    /* timer 4 ticks 19 times per byte, then stands still */
+    receiver(0x13);
+    wr(0, IRQEN, 4);
+    pokey_serial_in(0x43, 94);
+    int n = 0;
+    for (int c = 1; c < 5000; c++)
+        if (!(rd(c, IRQST) & 4)) {
+            n++;
+            expect(c == 51 + 47 * (n - 1), "timer 4 tick %d at %d", n, c);
+            pokey_write(IRQEN, 0);
+            pokey_write(IRQEN, 4);
+        }
+    expect(n == 19, "timer 4 ticked %d times", n);
+
+    /* all bytes, and senders that are too fast or too slow */
+    for (int b = 0; b < 256; b++)
+        expect(receive(b, 94) == b, "byte %02X", b);
+    for (unsigned bit = 90; bit <= 99; bit++)
+        expect(receive(0x55, bit) == 0x55 && receive(0xAA, bit) == 0xAA, "%u cycles per bit", bit);
+    expect(receive(0x55, 104) != 0x55 && receive(0x00, 104) == -1, "10%% too slow");
+    expect(receive(0x55, 80) != 0x55, "15%% too fast");
+    receiver(0x13);
+    pokey_serial_in(0x00, 104);
+    at(T + 1500);
+    expect(!(pokey_read(SKSTAT) & 0x80), "framing error");
+    expect(!(pokey_read(IRQST) & SIN), "SERIN in spite of a framing error");
+    wr(1501, SKRES, 0);
+    expect((pokey_read(SKSTAT) & 0xE0) == 0xE0, "SKRES clears the error bits");
+
+    /* bytes without a pause, and an overrun */
+    receiver(0x13);
+    pokey_serial_in(0x11, 94);
+    at(T + 940);
+    pokey_serial_in(0x22, 94);
+    at(T + 940 + 899);
+    expect(pokey_read(SERIN) == 0x22, "2nd byte %02X", pokey_read(SERIN));
+    expect(!(pokey_read(SKSTAT) & 0x20), "overrun");
+    wr(1900, SKRES, 0);
+    expect(pokey_read(SKSTAT) & 0x20, "SKRES clears the overrun");
+    receiver(0x13);
+    pokey_serial_in(0x11, 94);
+    irq_at("SERIN, 1st byte", SIN, 899);
+    ack(900, SIN);
+    at(T + 940);
+    pokey_serial_in(0x22, 94);
+    irq_at("SERIN, 2nd byte", SIN, 940 + 899);
+    expect((pokey_read(SKSTAT) & 0xE0) == 0xE0, "acknowledged: no overrun");
+    expect(pokey_read(SERIN) == 0x22, "2nd byte");
+    receiver(0x13);                         /* disabled: no interrupt, no overrun */
+    wr(0, IRQEN, 0);
+    pokey_serial_in(0x33, 94);
+    at(T + 940);
+    pokey_serial_in(0x44, 94);
+    at(T + 2000);
+    expect(pokey_read(IRQST) & SIN && (pokey_read(SKSTAT) & 0xE0) == 0xE0 && pokey_read(SERIN) == 0x44,
+           "interrupt disabled");
+
+    /* a break: zeros and framing errors as long as the line is low */
+    receiver(0x13);
+    pokey_serial_line(0);
+    expect(!(pokey_read(SKSTAT) & 0x10), "break: the line");
+    irq_at("break", SIN, 899);
+    expect(pokey_read(SERIN) == 0 && !(pokey_read(SKSTAT) & 0x80), "break: a zero with a framing error");
+    ack(900, SIN);
+    irq_at("break, again", SIN, 899 + 940);
+    ack(1840, SIN);
+    at(T + 1880);
+    pokey_serial_line(1);
+    at(T + 4000);
+    expect(pokey_read(SKSTAT) & 0x12, "break over");
+    /* a raw bit stream from the cassette, 600 baud */
+    fresh();
+    wr(-100, AUDCTL, 0x28); wr(-99, AUDF3, 0xCC); wr(-98, AUDF4, 5); wr(-97, SKCTL, 0);
+    wr(-90, SKCTL, 0x13); wr(-80, IRQEN, SIN);
+    frame = 0xB5 << 1 | 0x200;
+    for (int i = 0; i < 10; i++) {
+        at(T + (uint32_t)(i * 2990));       /* the tape is 1% slow */
+        pokey_serial_line(frame >> i & 1);
+    }
+    at(T + 30000);
+    expect(!(pokey_read(IRQST) & SIN) && pokey_read(SERIN) == 0xB5, "cassette: %02X", pokey_read(SERIN));
+    /* a glitch shorter than half a bit is not a start bit */
+    receiver(0x13);
+    pokey_serial_line(0);
+    at(T + 20);
+    pokey_serial_line(1);
+    expect(rd(100, SKSTAT) & 2, "glitch: busy");
+    at(T + 200);
+    pokey_serial_in(0x5A, 94);
+    irq_at("after a glitch", SIN, 200 + 899);
+    expect(pokey_read(SERIN) == 0x5A, "after a glitch: %02X", pokey_read(SERIN));
+
+    /* synchronous modes: timer 4 runs through, sampled at its second tick */
+    receiver(0x23);
+    wr(1, STIMER, 0);                       /* ticks at 52 + 47k, samples after odd ones */
+    int sample = 1 + 0x28 + 11 + 2;
+    wr(sample - 47 + 10, SKCTL, 3);         /* resets the clock's phase */
+    wr(sample - 47 + 12, SKCTL, 0x23);      /* first sample one tick after the first */
+    at(T + (uint32_t)sample);
+    pokey_serial_in(0x96, 94);
+    irq_at("synchronous", SIN, sample + 47 + 9 * 94);
+    expect(pokey_read(SERIN) == 0x96, "synchronous: %02X", pokey_read(SERIN));
+    /* external clock: nothing arrives, but the line can be read */
+    receiver(0x03);
+    pokey_serial_in(0x00, 94);
+    expect(!(rd(50, SKSTAT) & 0x10) && (rd(50, SKSTAT) & 2), "external clock");
+    expect(rd(2000, IRQST) & SIN, "external clock: no byte");
+    expect(pokey_serial_in_time() == 0, "external clock has no bit time");
+    /* init mode stops the receiver */
+    receiver(0x13);
+    pokey_serial_in(0x00, 94);
+    expect(!(rd(300, SKSTAT) & 2), "receiving");
+    wr(300, SKCTL, 0);
+    expect(pokey_read(SKSTAT) & 2, "init mode ends it");
+    expect(rd(2000, IRQST) & SIN, "init mode: no byte");
+    /* the receiver is switched on in mid-byte: the next 0 looks like a start bit */
+    receiver(0x03);
+    pokey_serial_in(0x0F, 94);              /* 0 1111 0000 1 */
+    wr(200, SKCTL, 0x13);
+    expect(rd(470 + 52, SKSTAT) & 2, "joined in mid-byte, too early");
+    expect(!(rd(470 + 53, SKSTAT) & 2), "joined in mid-byte");
+}
+
+static void test_async_timers(void)
+{
+    fresh();                                /* asynchronous mode stops timer 4 */
+    wr(-100, AUDF4, 2);
+    wr(0, STIMER, 0); wr(4, IRQEN, 4);
+    expect(!(rd(200, IRQST) & 4), "timer 4");
+    wr(200, IRQEN, 0); wr(204, SKCTL, 0x13); wr(208, STIMER, 0); wr(212, IRQEN, 4);
+    expect(rd(100000, IRQST) & 4, "timer 4 in asynchronous mode");
+    wr(100000, SKCTL, 3); wr(100004, IRQEN, 0); wr(100008, STIMER, 0); wr(100012, IRQEN, 4);
+    expect(!(rd(100200, IRQST) & 4), "timer 4 after asynchronous mode");
+    /* joined, 456 cycles: it starts again when asynchronous mode ends */
+    fresh();
+    wr(-100, AUDCTL, 0x28); wr(-99, AUDF3, 449 & 255); wr(-98, AUDF4, 449 >> 8);
+    wr(0, STIMER, 0); wr(4, IRQEN, 4);
+    irq_at("timer 3+4", 4, 449 + 11);
+    ack(500, 4);
+    wr(700, SKCTL, 0x13); wr(920, SKCTL, 3);
+    irq_at("timer 3+4 restarted", 4, 920 + 449 + 11);
+    ack(1400, 4);
+    irq_at("timer 3+4, loop 2", 4, 920 + 449 + 11 + 456);
+}
+
+/* the output wired to the input, at several speeds */
+static void test_loopback(void)
+{
+    static const int f[] = { 0, 8, 0x28, 0x5CC };
+    for (unsigned k = 0; k < sizeof f / sizeof f[0]; k++) {
+        int bit = 2 * (f[k] + 7), t, got = 0;
+        uint8_t bytes[6] = { 0x00, 0xFF, 0x55, 0xA3, 0x01, 0x80 };
+        fresh();
+        sent_n = 0;
+        wr(-100, AUDCTL, 0x78); wr(-99, AUDF1, f[k] & 255); wr(-98, AUDF2, f[k] >> 8);
+        wr(-97, AUDF3, f[k] & 255); wr(-96, AUDF4, f[k] >> 8);
+        wr(-95, SKCTL, 0); wr(-90, SKCTL, 0x73); wr(-85, STIMER, 0);
+        wr(0, IRQEN, SEROR | SIN); wr(1, SEROUT, bytes[0]);
+        int next = 1;
+        for (t = 2; t < 80 * bit; t++) {
+            at(T + (uint32_t)t);
+            pokey_serial_line(pokey_serial_out());
+            int st = pokey_read(IRQST);
+            if (!(st & SEROR)) {
+                pokey_write(IRQEN, SIN);
+                pokey_write(IRQEN, SEROR | SIN);
+                if (next < 6)
+                    pokey_write(SEROUT, bytes[next++]);
+            }
+            if (!(st & SIN)) {
+                expect(got < 6 && pokey_read(SERIN) == bytes[got], "loopback %d: byte %d is %02X",
+                       f[k], got, pokey_read(SERIN));
+                got++;
+                pokey_write(IRQEN, SEROR);
+                pokey_write(IRQEN, SEROR | SIN);
+            }
+        }
+        expect(got == 6 && sent_n == 6, "loopback %d: %d of 6 bytes", f[k], got);
+        expect((pokey_read(SKSTAT) & 0xE0) == 0xE0, "loopback %d: SKSTAT %02X", f[k], pokey_read(SKSTAT));
+        expect(sent_bit[3] == bit, "loopback: %d cycles per bit", sent_bit[3]);
+    }
+}
+
+/* two-tone mode with a byte going out: timer 2 runs during 0 bits only */
+static void test_two_tone_out(void)
+{
+    fresh();
+    wr(-100, SKCTL, 0x28); wr(-99, AUDCTL, 1);
+    wr(-98, AUDF1, 0); wr(-97, AUDF2, 1); wr(-96, AUDF4, 15);
+    wr(0, SKCTL, 0x2B); wr(8, STIMER, 0); wr(12, SEROUT, 0xFC); wr(20, IRQEN, 2);
+    int space = 0, mark = 0;
+    for (int t = 21; t < 192 * 114; t++)
+        if (!(rd(t, IRQST) & 2)) {
+            ack(t, 2);
+            if (t < 112 * 114) space++; else mark++;
+        }
+    expect(space >= 45 && space <= 50, "two-tone: timer 2 fired %d times for 3 zeros", space);
+    expect(mark == 0, "two-tone: timer 2 fired %d times for ones", mark);
+}
+
 int main(void)
 {
     mach_clock = 0xFFFFF000u;               /* the clock wraps in the middle */
@@ -605,6 +991,11 @@ int main(void)
     test_two_tone();
     test_irq();
     test_poly();
+    test_serial_out();
+    test_serial_in();
+    test_async_timers();
+    test_loopback();
+    test_two_tone_out();
     for (int i = 0; i < 20; i++) {
         test_random(0x61, 0, 0, 20);
         test_random(0x60, 0, 0, 255);

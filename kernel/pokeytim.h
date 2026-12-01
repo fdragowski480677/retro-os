@@ -55,6 +55,7 @@ void ptim_hold(struct pokeytim *x, int on, uint32_t now);   /* timers 3 and 4 */
 /* When to look at timer i again: its next output, or the first moment when
  * that is known. 0 = it stands still. */
 int ptim_next(const struct pokeytim *x, int i, uint32_t *when);
+uint32_t ptim_period(const struct pokeytim *x, int i);  /* in cycles; 0 = stopped */
 /* the first pulse of the 15 kHz clock in or after cycle t */
 uint32_t ptim_pulse15(const struct pokeytim *x, uint32_t t);
 

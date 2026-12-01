@@ -15,8 +15,14 @@ void pokey_break(void);                 /* the BREAK key was hit */
 void pokey_frame(void);                 /* once per frame (key hold time) */
 extern uint8_t pokey_kbcode, pokey_irqst, pokey_irqen;
 
-/* serial port, device side (sio.c). Cycles are machine cycles. */
+/* serial port, device side (sio.c). Cycles are machine cycles. POKEY calls
+ * sio_byte_out(byte, cycles per bit) when the stop bit has been sent. */
 void pokey_serial_in(uint8_t byte, unsigned cycles_per_bit);
                                         /* a device starts sending a byte now */
+void pokey_serial_line(int level);      /* a raw bit stream (cassette): the input
+                                         * line goes to 0 or 1 now; it rests at 1 */
+int  pokey_serial_out(void);            /* the output line now: 0 or 1 */
+unsigned pokey_serial_out_time(void);   /* cycles per bit POKEY would send with, */
+unsigned pokey_serial_in_time(void);    /* ... receive with; 0 = external clock */
 
 #endif

@@ -64,6 +64,15 @@ static void load(struct pokeytim *x, int i, uint32_t when, uint32_t now)
         count(x, i, x->audf[i] + 1u, when);
 }
 
+uint32_t ptim_period(const struct pokeytim *x, int i)
+{
+    int pair = joined_high(x, i);
+    unsigned step = x->step[pair ? i - 1 : i], f = x->audf[i];
+    if (pair)
+        f = f << 8 | x->audf[i - 1];
+    return step == 1 ? f + (pair ? 7 : 4) : (f + 1) * step;
+}
+
 static void underflow(struct pokeytim *x, int i, uint32_t now)
 {
     struct ptimer *t = &x->t[i];
@@ -83,12 +92,8 @@ static void underflow(struct pokeytim *x, int i, uint32_t now)
         int pair = joined_high(x, i);
         int mask = pair ? 3 << (i - 1) : 1 << i;
         if (!(x->listen & mask) && !(i < 2 && (x->skctl & 8))) {
-            /* nobody wants to know: skip whole periods */
-            unsigned step = x->step[pair ? i - 1 : i], f = x->audf[i];
-            if (pair)
-                f = f << 8 | x->audf[i - 1];
-            uint32_t p = step != 1 ? (f + 1) * step : f + (pair ? 7 : 4);
-            if (p && now - c >= p) {
+            uint32_t p = ptim_period(x, i);
+            if (p && now - c >= p) {    /* nobody wants to know: skip whole periods */
                 uint32_t k = (now - c) / p;
                 c += k * p;
                 n += k;
