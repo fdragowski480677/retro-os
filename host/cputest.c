@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include "cpu6502.h"
 
+uint8_t cpu_read(uint16_t addr);
+void cpu_write(uint16_t addr, uint8_t value);
+
 static uint8_t mem[65536];
 static unsigned long long cycles;
 uint8_t cpu_read(uint16_t a) { cycles++; return mem[a]; }

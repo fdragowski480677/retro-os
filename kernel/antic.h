@@ -1,47 +1,39 @@
-/* antic.h - ANTIC (display list processor) and GTIA (colours, players and
- * missiles, priorities, collisions) for the 6502 machine, one scan line
- * at a time.
+/* antic.h - ANTIC: the display list, all DMA, the vertical and display
+ * list interrupts, WSYNC, and the position of the beam.
  *
- * The picture is 384 x 240 hi-res pixels: colour clocks 32-223 across
- * (a wide playfield) and scan lines 8-247 down. A normal playfield is the
- * 320 pixels in the middle, like on a TV. */
+ * machine.c calls antic_cycle() in every cycle in which ANTIC has
+ * something to do (antic_next says when that is). It returns 1 if ANTIC
+ * takes the bus, and then the CPU has to wait. */
 #ifndef ANTIC_H
 #define ANTIC_H
 #include <stdint.h>
 
-#define SCR_W       384
-#define SCR_H       240
-#define FIRST_LINE  8
-#define VBL_LINE    248
-#define PAL_LINES   312
 #define LINE_CYCLES 114
+#define VBL_LINE    248
 
-struct antic {
-    uint8_t dmactl, chactl, hscrol, vscrol, pmbase, chbase, nmien, nmist;
-    uint16_t dlist;
-};
+extern uint32_t antic_next;             /* mach_clock of its next busy cycle */
+extern uint32_t antic_line_clock;       /* ... of cycle 0 of this scan line */
+extern int antic_line;                  /* scan line, 0-311 (0-261 for NTSC) */
+extern int antic_rdy_low;               /* WSYNC holds the CPU's reads back */
+extern int antic_frames;                /* counts frames: up by one at line 248 */
 
-struct gtia {
-    uint8_t hposp[4], hposm[4], sizep[4], sizem, grafp[4], grafm;
-    uint8_t colpm[4], colpf[4], colbk, prior, vdelay, gractl, consol_out;
-    uint8_t mpf[4], ppf[4], mpl[4], ppl[4];        /* collisions */
-};
-
-extern struct antic antic;
-extern struct gtia gtia;
+void antic_reset(void);
+int  antic_cycle(void);
+void antic_write(int reg, uint8_t v);   /* reg 0-15 */
+uint8_t antic_read(int reg);
 
 uint8_t antic_mem(uint16_t addr);       /* machine.c: what ANTIC's DMA sees */
 
-void antic_reset(void);
-void antic_write(int reg, uint8_t v);   /* reg 0-15 */
-uint8_t antic_read(int reg, int line);
-void gtia_write(int reg, uint8_t v);    /* reg 0-31 */
-uint8_t gtia_read(int reg);             /* collision registers 0-15 */
-
-/* Start of a scan line: run the display list. Returns the CPU cycles ANTIC
- * steals on this line; *dli = 1 if a display list interrupt is due. */
-int  antic_line_start(int line, int *dli);
-/* End of a scan line: draw it. out[] gets Atari colours (0-255). */
-void antic_line_draw(int line, uint8_t out[SCR_W]);
+/* The playfield of the scan line the beam is on, for GTIA: one code per
+ * colour clock, from 8 clocks before the line starts. In the hi-res modes
+ * (2, 3, F) a code is two pixels, one bit each; in the others it is 0 for
+ * the background, 1-3 for PF0-PF2, 7 for PF3. */
+extern struct playfield {
+    uint8_t visible;                    /* lines 8-247 */
+    uint8_t unblanked;                  /* a blank line that ANTIC fails to blank */
+    uint8_t hires;
+    uint8_t scrolled;                   /* HSCROL bit 0 delays the picture */
+    uint8_t code[8 + 228 + 36];
+} playfield;
 
 #endif

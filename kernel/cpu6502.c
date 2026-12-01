@@ -14,6 +14,13 @@
  * Every documented instruction is here, decimal mode as the NMOS chip does
  * it (N, V and Z come from the binary sum), and the undocumented ones. */
 #include "cpu6502.h"
+#ifndef CPU_TEST                        /* host tests bring their own memory */
+#include "bus.h"
+#else
+uint8_t cpu_read(uint16_t addr);
+void cpu_write(uint16_t addr, uint8_t value);
+#define cpu_read_last cpu_read
+#endif
 
 struct cpu cpu;
 
@@ -28,7 +35,7 @@ static inline void poll(void)
 }
 
 /* the last cycle of an instruction */
-static inline uint8_t last_rd(uint16_t a)            { poll(); return cpu_read(a); }
+static inline uint8_t last_rd(uint16_t a)            { poll(); return cpu_read_last(a); }
 static inline void    last_wr(uint16_t a, uint8_t v) { poll(); cpu_write(a, v); }
 
 void cpu_push(uint8_t v) { WR(0x100 | cpu.s, v); cpu.s--; }

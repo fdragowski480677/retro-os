@@ -115,12 +115,12 @@ $(BUILD)/fptest: host/fptest.c kernel/fp.c kernel/fp.h
 
 $(BUILD)/cputest: host/cputest.c kernel/cpu6502.c kernel/cpu6502.h
 	@mkdir -p $(@D)
-	gcc -std=gnu11 -O2 -g -Wall -Wextra -Ikernel -o $@ host/cputest.c kernel/cpu6502.c
+	gcc -std=gnu11 -O2 -g -Wall -Wextra -DCPU_TEST -Ikernel -o $@ host/cputest.c kernel/cpu6502.c
 
 $(BUILD)/cyctest: host/cyctest.c kernel/cpu6502.c kernel/cpu6502.h
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
-	    -Ikernel -o $@ host/cyctest.c kernel/cpu6502.c
+	    -DCPU_TEST -Ikernel -o $@ host/cyctest.c kernel/cpu6502.c
 
 # Klaus Dormann's 6502 functional test (GPL, not part of RETRO OS): put
 # 6502_functional_test.bin from github.com/Klaus2m5/6502_65C02_functional_tests

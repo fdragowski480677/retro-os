@@ -716,6 +716,8 @@ static void cio_return(void)
 static void dev_trap(int dev, int op)
 {
     int n = (cpu.x >> 4) & 7, err = 0;
+    if (dev == DEV_E && cio_device(n) != 'E')
+        n = 0;                              /* programs call E: without an IOCB in X */
     uint8_t c = cpu.a;
     uint8_t spec[64];
     int len = 0;

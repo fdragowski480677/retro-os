@@ -18,6 +18,9 @@
 #include <string.h>
 #include "cpu6502.h"
 
+uint8_t cpu_read(uint16_t a);
+void cpu_write(uint16_t a, uint8_t v);
+
 static uint8_t mem[65536];
 static struct { uint16_t a; uint8_t v, wr; } log_[64];
 static int n_log, checks, bad;
