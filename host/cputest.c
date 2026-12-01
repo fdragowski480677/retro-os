@@ -5,9 +5,13 @@
 #include <stdlib.h>
 #include "cpu6502.h"
 
+uint8_t cpu_read(uint16_t addr);
+void cpu_write(uint16_t addr, uint8_t value);
+
 static uint8_t mem[65536];
-uint8_t cpu_read(uint16_t a) { return mem[a]; }
-void cpu_write(uint16_t a, uint8_t v) { mem[a] = v; }
+static unsigned long long cycles;
+uint8_t cpu_read(uint16_t a) { cycles++; return mem[a]; }
+void cpu_write(uint16_t a, uint8_t v) { cycles++; mem[a] = v; }
 void cpu_trap(uint8_t n) { (void)n; cpu.jammed = 1; }
 
 int main(int argc, char **argv)
@@ -19,10 +23,10 @@ int main(int argc, char **argv)
     unsigned start = strtoul(argv[2], 0, 16), ok = strtoul(argv[3], 0, 16);
     cpu_reset();
     cpu.pc = (uint16_t)start;
-    unsigned long long n = 0, cycles = 0;
+    unsigned long long n = 0;
     for (;;) {
         uint16_t pc = cpu.pc;
-        cycles += cpu_step();
+        cpu_step();
         n++;
         if (cpu.pc == pc || cpu.jammed) {
             printf("stopped at $%04X after %llu instructions, %llu cycles\n", pc, n, cycles);

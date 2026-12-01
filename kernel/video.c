@@ -53,11 +53,17 @@ void video_set_reg(uint8_t index, uint8_t atari_color)
     irq_restore(flags);
 }
 
+typedef uint32_t __attribute__((may_alias, aligned(1))) four_pixels;
+
 static void fill_screen_rect(int x, int y, int w, int h, uint8_t c)
 {
+    uint32_t four = c * 0x01010101u;
     for (int r = 0; r < h; r++) {
         uint8_t *p = fb + (y + r) * pitch + x;
-        for (int i = 0; i < w; i++)
+        int i = 0;
+        for (; i + 4 <= w; i += 4)
+            *(four_pixels *)(p + i) = four;
+        for (; i < w; i++)
             p[i] = c;
     }
 }
@@ -103,6 +109,11 @@ void video_fill(int x, int y, int w, int h, uint8_t c)
 
 static int m_scale, m_ox, m_oy, m_w, m_h, m_cx, m_cy, m_border = -1;
 
+/* What the screen shows, in Atari pixels: only what changed is drawn again,
+ * because the screen is much slower than memory. */
+static uint8_t shown[MACH_PIC_H][MACH_PIC_W] __attribute__((aligned(4)));
+static uint8_t shown_valid[MACH_PIC_H];
+
 void video_machine_begin(void)
 {
     uint32_t flags = irq_save();
@@ -119,25 +130,39 @@ void video_machine_begin(void)
     m_oy = (height - m_h * m_scale) / 2;
     fill_screen_rect(0, 0, width, height, 0);
     m_border = 0;
+    for (int y = 0; y < MACH_PIC_H; y++)
+        shown_valid[y] = 0;
 }
 
 void video_machine_line(int y, const uint8_t *px)
 {
-    y -= m_cy;
-    if (y < 0 || y >= m_h)
+    int at = y - m_cy;
+    if (at < 0 || at >= m_h)
         return;
-    px += m_cx;
-    uint8_t *row = fb + (m_oy + y * m_scale) * pitch + m_ox;
+    const four_pixels *now = (const four_pixels *)(px + m_cx);
+    four_pixels *old = (four_pixels *)(shown[y] + m_cx);
+    int from = 0, to = m_w / 4;
+    if (shown_valid[y]) {
+        while (from < to && now[from] == old[from])
+            from++;
+        while (to > from && now[to - 1] == old[to - 1])
+            to--;
+    }
+    shown_valid[y] = 1;
+    uint8_t *row = fb + (m_oy + at * m_scale) * pitch + m_ox + from * 4 * m_scale;
     if (m_scale == 1) {
-        for (int i = 0; i < m_w; i++)
-            row[i] = px[i];
+        for (int i = from; i < to; i++, row += 4)
+            *(four_pixels *)row = old[i] = now[i];
         return;
     }
-    for (int i = 0; i < m_w; i++)
-        row[2 * i] = row[2 * i + 1] = px[i];
-    uint8_t *next = row + pitch;
-    for (int i = 0; i < 2 * m_w; i++)
-        next[i] = row[i];
+    for (int i = from; i < to; i++, row += 8) {
+        uint32_t p = old[i] = now[i];
+        uint32_t left = (p & 0xFF) * 0x0101 | (p >> 8 & 0xFF) * 0x01010000;
+        uint32_t right = (p >> 16 & 0xFF) * 0x0101 | (p >> 24) * 0x01010000;
+        four_pixels *a = (four_pixels *)row, *b = (four_pixels *)(row + pitch);
+        a[0] = b[0] = left;
+        a[1] = b[1] = right;
+    }
 }
 
 void video_machine_border(uint8_t c)

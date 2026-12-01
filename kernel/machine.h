@@ -21,17 +21,32 @@ int  machine_run(const char *name, const uint8_t *data, uint32_t len);
 void machine_key(int code);       /* keyboard.c: an Atari key code */
 void machine_break(void);         /* the BREAK key */
 int  machine_key_pending(void);   /* keys not yet delivered to the 6502 */
-void machine_idle(void);          /* C code waits: keep frames going */
+void machine_idle(void);          /* C code waits: let a frame pass */
+
+/* For C code that runs inside a ROM trap (see docs/DESIGN.md). */
+void machine_spend(uint32_t cycles);    /* CPU cycles pass, interrupts are served */
+void machine_call(uint16_t addr);       /* a 6502 subroutine, until its RTS */
 
 /* for the OS (xos.c) */
 uint8_t bus_read(uint16_t addr);
 void bus_write(uint16_t addr, uint8_t v);
+void machine_map(void);           /* the memory banking has changed */
 void machine_stop(int reason);
 void machine_hw_reset(void);
+extern uint8_t basic_rom[0x2000]; /* at $A000 when PORTB bit 1 is 0 */
+
+/* a PAL machine by default; NTSC has 262 lines and another PAL register */
+void machine_set_ntsc(int on);
+int  machine_ntsc(void);
+
+/* joystick and trigger in port 2 (keyboard.c may define them) */
+int kbd_stick2(void);
+int kbd_trigger2(void);
 
 /* Time. mach_clock counts machine cycles (1.77 MHz) and wraps; compare
  * with (int32_t)(a - b). A chip asks to be called at an exact cycle; one
- * event of each kind can be pending. */
+ * event of each kind can be pending. It runs at the start of that cycle,
+ * before the CPU's access. */
 extern uint32_t mach_clock;
 enum mach_event {
     EV_TIMER1, EV_TIMER2, EV_TIMER4,    /* pokey.c */

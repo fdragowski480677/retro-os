@@ -115,7 +115,18 @@ $(BUILD)/fptest: host/fptest.c kernel/fp.c kernel/fp.h
 
 $(BUILD)/cputest: host/cputest.c kernel/cpu6502.c kernel/cpu6502.h
 	@mkdir -p $(@D)
-	gcc -std=gnu11 -O2 -g -Wall -Wextra -Ikernel -o $@ host/cputest.c kernel/cpu6502.c
+	gcc -std=gnu11 -O2 -g -Wall -Wextra -DCPU_TEST -Ikernel -o $@ host/cputest.c kernel/cpu6502.c
+
+$(BUILD)/cyctest: host/cyctest.c kernel/cpu6502.c kernel/cpu6502.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -DCPU_TEST -Ikernel -o $@ host/cyctest.c kernel/cpu6502.c
+
+# the machine without its OS: host/coretest.c is the OS here
+$(BUILD)/coretest: host/coretest.c $(SIM_SRC) $(wildcard kernel/*.h)
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -DHOST_SIM -Iboot -Ikernel -o $@ host/coretest.c $(filter-out host/sim.c kernel/xos.c,$(SIM_SRC))
 
 # Klaus Dormann's 6502 functional test (GPL, not part of RETRO OS): put
 # 6502_functional_test.bin from github.com/Klaus2m5/6502_65C02_functional_tests
@@ -145,7 +156,9 @@ $(BUILD)/pokeytest: host/pokeytest.c kernel/pokey.c kernel/pokeytim.c $(wildcard
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -DHOST_SIM -Ikernel -o $@ host/pokeytest.c kernel/pokey.c kernel/pokeytim.c
 
-test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest
+test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/cyctest $(BUILD)/coretest
+	$(BUILD)/cyctest
+	$(BUILD)/coretest
 	$(BUILD)/pokeytest
 	$(BUILD)/sndtest
 	$(BUILD)/fptest

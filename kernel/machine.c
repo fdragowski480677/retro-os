@@ -1,13 +1,15 @@
 /* machine.c - the 65XE hardware around the 6502: memory banking (PORTB),
- * the bus that connects the chips, time, and the PAL frame: 312 scan lines of 114 CPU
- * cycles, 50 frames a second.
+ * the bus that connects the chips, time and frames, and the services that
+ * let C code in the ROM wait or call 6502 code.
  *
  * RAM is vmem[], the same 64 KiB BASIC uses; it is saved before a program
  * runs and put back when it exits, so the BASIC program survives. */
 #include "machine.h"
 #include "antic.h"
+#include "bus.h"
 #include "cart.h"
 #include "cpu6502.h"
+#include "gtia.h"
 #include "pia.h"
 #include "pokey.h"
 #include "xos.h"
@@ -23,44 +25,185 @@
 
 int machine_active;
 
-static int trig_latch;                      /* GRACTL bit 2: fire button latched */
-
-static int running, exit_reason, wsync, frame_abort, cur_line;
-static long budget;
+static int running, exit_reason, ntsc;
 static uint8_t saved_ram[65536];
-static kjmp_buf idle_escape;
+
+void machine_set_ntsc(int on) { ntsc = on; }
+int  machine_ntsc(void)       { return ntsc; }
+
+__attribute__((weak)) int kbd_stick2(void)   { return 15; }
+__attribute__((weak)) int kbd_trigger2(void) { return 0; }
+__attribute__((weak)) void sound_console(int level) { (void)level; }
 
 /* ---- memory ----------------------------------------------------------------- */
 
-static int os_rom_on(void)
+uint8_t basic_rom[0x2000];
+const uint8_t *mach_rd[256];
+uint8_t *mach_wr[256];
+uint8_t mach_bus;
+
+static int mapped_cart = -1;                /* what the page tables were made for */
+
+/* ROM at address a, as PORTB has it; 0 if there is none */
+static const uint8_t *rom_at(uint16_t a)
 {
-    return pia_portb() & 1;
+    uint8_t b = pia_portb();
+    if (a >= 0xC000)
+        return (b & 1) && (a < 0xD000 || a >= 0xD800) ? &xos_rom[a - 0xC000] : 0;
+    if (a >= 0xA000)
+        return b & 2 ? 0 : &basic_rom[a - 0xA000];
+    if (a >= 0x5000 && a < 0x5800 && (b & 0x81) == 0x01)
+        return &xos_rom[a - 0x5000 + 0x1000];       /* the self-test window */
+    return 0;
+}
+
+static void map_pages(int from, int to)
+{
+    for (int page = from; page < to; page++) {
+        uint16_t a = (uint16_t)(page << 8);
+        const uint8_t *rom = rom_at(a);
+        mach_rd[page] = rom ? rom : &vmem[a];
+        mach_wr[page] = rom ? 0 : &vmem[a];
+        /* the registers; and a cartridge decides for every access itself */
+        if ((page >= 0xD0 && page < 0xD8) || (a >= mapped_cart && page < 0xC0))
+            mach_rd[page] = 0, mach_wr[page] = 0;
+    }
+}
+
+void machine_map(void)
+{
+    static int last_portb;
+    int changed = last_portb ^ pia_portb();
+    if (mapped_cart != cart_start()) {
+        mapped_cart = cart_start();
+        map_pages(0x00, 0x100);
+    } else {
+        if (changed & 0x81) map_pages(0x50, 0x58);
+        if (changed & 0x02) map_pages(0xA0, 0xC0);
+        if (changed & 0x01) { map_pages(0xC0, 0xD0); map_pages(0xD8, 0x100); }
+    }
+    last_portb = pia_portb();
 }
 
 /* what ANTIC's DMA sees: memory without hardware side effects */
 uint8_t antic_mem(uint16_t a)
 {
     uint8_t v;
-    if (a >= 0xC000 && os_rom_on() && (a < 0xD000 || a >= 0xD800))
-        return xos_rom[a - 0xC000];
     if (a >= 0xD000 && a < 0xD800)
         return 0xFF;
-    if (a >= 0x5000 && a < 0x5800 && (pia_portb() & 0x81) == 0x01)
-        return xos_rom[a - 0x5000 + 0x1000];    /* self-test ROM window */
     if (cart_read(a, &v))
         return v;
-    return vmem[a];
+    const uint8_t *rom = rom_at(a);
+    return rom ? *rom : vmem[a];
 }
 
-/* ---- time ----------------------------------------------------------------- */
+/* The CPU's accesses outside plain memory. Nobody answers at $D1xx, $D6xx
+ * and $D7xx, and the 65XE has no pull-ups on its data bus: what was there
+ * last is read again. */
+uint8_t mach_io_read(uint16_t a)
+{
+    switch (a >> 8) {
+    case 0xD0: return gtia_read(a & 31);
+    case 0xD2: return pokey_read(a & 15);
+    case 0xD3: return pia_read(a & 3);
+    case 0xD4: return antic_read(a & 15);
+    case 0xD5: {
+        uint8_t v = cart_control(a, 0, 0);
+        return cart_start() < 0xC000 ? v : mach_bus;
+    }
+    case 0xD1: case 0xD6: case 0xD7:
+        return mach_bus;
+    default:
+        return antic_mem(a);
+    }
+}
 
-uint32_t mach_clock;
+void mach_io_write(uint16_t a, uint8_t v)
+{
+    switch (a >> 8) {
+    case 0xD0: gtia_write(a & 31, v); break;
+    case 0xD2: pokey_write(a & 15, v); break;
+    case 0xD3:
+        pia_write(a & 3, v);
+        machine_map();
+        break;
+    case 0xD4: antic_write(a & 15, v); break;
+    case 0xD5: cart_control(a, v, 1); break;
+    case 0xD1: case 0xD6: case 0xD7: break;
+    default:
+        if (!rom_at(a) && !cart_write(a, v))
+            vmem[a] = v;
+        break;
+    }
+}
+
+/* C code's accesses, which take no time */
+uint8_t bus_read(uint16_t a)
+{
+    return a >= 0xD000 && a < 0xD800 ? mach_io_read(a) : antic_mem(a);
+}
+
+void bus_write(uint16_t a, uint8_t v)
+{
+    mach_io_write(a, v);
+}
+
+/* $02 nn: an OS trap, in the ROM or in a program's copy of it in RAM.
+ * (BASIC's ROM, $A000-$BFFF, will have its own here.) Anywhere else it is
+ * what it is on every 6502, an instruction that locks the chip up. */
+void cpu_trap(uint8_t n)
+{
+    uint16_t at = (uint16_t)(cpu.pc - 2);
+    if (at >= 0xC000 && (at < 0xD000 || at >= 0xD800) &&
+        xos_rom[at - 0xC000] == 0x02 && xos_rom[at - 0xC000 + 1] == n) {
+        xos_trap(n);
+        if (mapped_cart != cart_start())
+            machine_map();
+        return;
+    }
+    cpu.jammed = 1;
+    cpu.pc = at;
+}
+
+void machine_hw_reset(void)
+{
+    pia_reset();
+    antic_reset();
+    gtia_reset();
+    pokey_reset();
+    mapped_cart = -1;
+    machine_map();
+}
+
+/* ---- time ------------------------------------------------------------------- */
+
+uint32_t mach_clock, mach_next = 1;
+static uint32_t event_next;                 /* when the next event is due */
 static struct { uint32_t when; void (*fn)(void); } event[EV_COUNT];
+
+void mach_reschedule(void)
+{
+    mach_next = (int32_t)(event_next - antic_next) < 0 ? event_next : antic_next;
+    if ((int32_t)(mach_next - mach_clock) <= 0)
+        mach_next = mach_clock + 1;
+}
+
+static void find_event(void)
+{
+    event_next = mach_clock + 0x10000000;
+    for (int i = 0; i < EV_COUNT; i++)
+        if (event[i].fn && (int32_t)(event[i].when - event_next) < 0)
+            event_next = event[i].when;
+}
 
 void mach_schedule(int ev, uint32_t when, void (*fn)(void))
 {
     event[ev].when = when;
     event[ev].fn = fn;
+    if ((int32_t)(when - event_next) < 0) {
+        event_next = when;
+        mach_reschedule();
+    }
 }
 
 void mach_cancel(int ev)
@@ -71,97 +214,58 @@ void mach_cancel(int ev)
 static void run_events(void)
 {
     for (int i = 0; i < EV_COUNT; i++)
-        while (event[i].fn && (int32_t)(mach_clock - event[i].when) >= 0) {
+        if (event[i].fn && (int32_t)(mach_clock - event[i].when) >= 0) {
             void (*fn)(void) = event[i].fn;
             event[i].fn = 0;
             fn();
         }
+    find_event();
 }
 
-int machine_line(void)    { return cur_line; }
-int machine_cycle_x(void) { return 0; }
+int machine_line(void)    { return antic_line; }
+int machine_cycle_x(void) { return (int)(mach_clock - antic_line_clock); }
 
-/* ---- the bus -------------------------------------------------------------- */
-
-static uint8_t trig0(void)
+/* The start of a cycle in which something happens; 1 if ANTIC takes the bus. */
+static int busy_cycle(void)
 {
-    if (kbd_trigger())
-        trig_latch = 1;
-    if (gtia.gractl & 4)
-        return trig_latch ? 0 : 1;
-    trig_latch = 0;
-    return kbd_trigger() ? 0 : 1;
+    int taken = 0;
+    if ((int32_t)(mach_clock - event_next) >= 0)
+        run_events();
+    if (mach_clock == antic_next)
+        taken = antic_cycle();
+    mach_reschedule();
+    return taken;
 }
 
-uint8_t bus_read(uint16_t a)
+static int next_cycle(void)
 {
-    if (a >= 0xD000 && a < 0xD800) {
-        switch (a >> 8) {
-        case 0xD0: {
-            int r = a & 31;
-            if (r < 16)  return gtia_read(r);
-            if (r == 16) return trig0();
-            if (r < 19)  return 1;
-            if (r == 19) return cart_present() ? 1 : 0;             /* TRIG3 */
-            if (r == 20) return 0x01;                               /* PAL */
-            if (r == 31) return (uint8_t)(kbd_consol() & ~(gtia.consol_out & 7) & 7);
-            return 0x0F;
+    return ++mach_clock == mach_next && busy_cycle();
+}
+
+/* A read waits while ANTIC has the bus, and while WSYNC holds RDY low. In
+ * the second case the CPU repeats the read, and if it is the last cycle of
+ * the instruction it goes on looking at its interrupt lines. */
+void mach_wait_read(uint16_t a, int last)
+{
+    int taken = busy_cycle();
+    while (taken || antic_rdy_low) {
+        if (!taken) {
+            if (last && cpu_interrupted())
+                cpu.service = 1;
+            if (mach_rd[a >> 8])
+                mach_bus = mach_rd[a >> 8][a & 0xFF];
+            mach_clock = mach_next - 1;     /* nothing changes until then */
         }
-        case 0xD2: return pokey_read(a & 15);
-        case 0xD3: return pia_read(a & 3);
-        case 0xD4: return antic_read(a & 15, cur_line);
-        case 0xD5: return cart_control(a, 0, 0);
-        default:   return 0xFF;
-        }
+        taken = next_cycle();
     }
-    return antic_mem(a);
 }
 
-void bus_write(uint16_t a, uint8_t v)
+/* A write waits for ANTIC only. */
+void mach_wait_write(void)
 {
-    if (a >= 0xD000 && a < 0xD800) {
-        switch (a >> 8) {
-        case 0xD0: gtia_write(a & 31, v); break;
-        case 0xD2: pokey_write(a & 15, v); break;
-        case 0xD3: pia_write(a & 3, v); break;
-        case 0xD4:
-            if ((a & 15) == 0xA)
-                wsync = 1;
-            else
-                antic_write(a & 15, v);
-            break;
-        case 0xD5: cart_control(a, v, 1); break;
-        }
-        return;
-    }
-    if (a >= 0xC000 && os_rom_on())
-        return;
-    if (cart_write(a, v))
-        return;
-    vmem[a] = v;
-}
-
-uint8_t cpu_read(uint16_t a)          { return bus_read(a); }
-void cpu_write(uint16_t a, uint8_t v) { bus_write(a, v); }
-
-/* $02 nn is an OS trap only when executed from the OS ROM */
-void cpu_trap(uint8_t n)
-{
-    uint16_t at = (uint16_t)(cpu.pc - 2);
-    if (!os_rom_on() || at < 0xC000 || (at >= 0xD000 && at < 0xD800)) {
-        cpu.jammed = 1;
-        cpu.pc = at;
-        return;
-    }
-    xos_trap(n);
-}
-
-void machine_hw_reset(void)
-{
-    antic_reset();
-    pokey_reset();
-    pia_reset();
-    trig_latch = 0;
+    int taken = busy_cycle();
+    while (taken)
+        taken = next_cycle();
 }
 
 /* ---- keyboard: a small queue, so interrupt handlers never touch the
@@ -200,70 +304,23 @@ static int take_key(void)
 }
 
 /* start of a frame: hand one key (or BREAK) to POKEY */
-static void deliver_input(int with_cpu)
+static void deliver_input(void)
 {
     pokey_frame();
     if (break_pending) {
         break_pending = 0;
-        if (with_cpu)
-            pokey_break();
-        else
-            xos_break_event();
+        pokey_break();
     }
     int k = take_key();
-    if (k < 0)
-        return;
-    pokey_key(k);
-    if (!with_cpu)
-        xos_key_event(k);
+    if (k >= 0)
+        pokey_key(k);
 }
 
-/* ---- frames --------------------------------------------------------------- */
+/* ---- frames ----------------------------------------------------------------- */
 
-static uint8_t linebuf[SCR_W];
-
-static void run_frame(int with_cpu)
-{
-    frame_abort = 0;
-    deliver_input(with_cpu);
-    for (int line = 0; line < PAL_LINES; line++) {
-        int dli;
-        cur_line = line;
-        if (line == VBL_LINE) {
-            antic.nmist = (uint8_t)((antic.nmist & ~0x80) | 0x40);
-            if (with_cpu && (antic.nmien & 0x40))
-                cpu.nmi_pending = 1;
-        }
-        int stolen = antic_line_start(line, &dli);
-        if (with_cpu) {
-            if (dli)
-                cpu.nmi_pending = 1;
-            budget += LINE_CYCLES - stolen;
-            wsync = 0;
-            while (budget > 0 && running) {
-                budget -= cpu_step();
-                if (wsync) {
-                    budget = 0;
-                    break;
-                }
-            }
-            mach_clock += LINE_CYCLES;
-            run_events();
-            sound_line();
-            if (frame_abort)                /* C code ran whole frames meanwhile */
-                return;
-        }
-        if (!with_cpu) {
-            mach_clock += LINE_CYCLES;
-            sound_line();
-        }
-        if (line >= FIRST_LINE && line < FIRST_LINE + SCR_H) {
-            antic_line_draw(line, linebuf);
-            video_machine_line(line - FIRST_LINE, linebuf);
-        }
-    }
-    video_machine_border(gtia.colbk);
-}
+static kjmp_buf top;                        /* machine_run(), from anywhere */
+enum { TOP_WARM = 1, TOP_POWER, TOP_GO_ON };
+static int frames_done;
 
 #ifdef HOST_SIM
 void sim_machine_frame(void);
@@ -274,33 +331,129 @@ static void wait_frame(void)
 #ifdef HOST_SIM
     sim_machine_frame();
 #else
-    static uint32_t next;
+    static uint32_t next, part;             /* milliseconds, and hundredths of one */
     uint32_t now = timer_ticks();
     if ((int32_t)(now - next) > 100 || (int32_t)(next - now) > 100)
         next = now;                         /* far off: don't try to catch up */
-    next += 20;
+    part += ntsc ? 1669 : 2000;
+    next += part / 100;
+    part %= 100;
     while ((int32_t)(timer_ticks() - next) < 0)
         cpu_sti_hlt();
 #endif
 }
 
-/* C code of the OS (the screen editor waiting for Ctrl+1, the printer...)
- * waits: keep the clock, the keyboard and the picture going. */
-void machine_idle(void)
+/* The beam has left the picture: show it, wait, look at the keyboard. */
+static void frame_end(void)
 {
+    frames_done = antic_frames;
+    video_machine_border(gtia_border);
     wait_frame();
-    xos_idle_vbi();
-    run_frame(0);
-    frame_abort = 1;
     int r = kbd_take_reset();
     if (r)
-        klongjmp(idle_escape, r);
+        klongjmp(top, r == 1 ? TOP_WARM : TOP_POWER);
+    deliver_input();
+}
+
+static void step(void)
+{
+    cpu_step();
+    if (antic_frames != frames_done)
+        frame_end();
 }
 
 void machine_stop(int reason)
 {
     running = 0;
     exit_reason = reason;
+}
+
+/* ---- C code that lets 6502 code run ------------------------------------------ */
+
+/* One of these for every place where C code waits for 6502 code to come
+ * back, the innermost first. */
+static struct parked {
+    uint16_t pc;                            /* where the CPU stands ... */
+    uint8_t s;                              /* ... and its stack pointer there */
+    struct parked *outer;
+    kjmp_buf again;
+} *parked;
+
+static int depth;
+#define MAX_DEPTH 16
+
+/* Run 6502 code until it returns to where the CPU was parked. If it throws
+ * the return address away instead (S is higher than it was), it will never
+ * come back, and C code that still has a place on the 6502's stack, or the
+ * main loop, takes over. */
+static void run_back(uint16_t pc, uint8_t s)
+{
+    struct parked here;
+    here.pc = pc;
+    here.s = s;
+    here.outer = parked;
+    volatile int level = ++depth;
+    if (ksetjmp(here.again))
+        depth = level;
+    parked = &here;
+    while (cpu.pc != here.pc || cpu.s != here.s) {
+        step();
+        if (!running)
+            klongjmp(top, TOP_GO_ON);
+        if ((int8_t)(cpu.s - here.s) > 0) {
+            struct parked *p = here.outer;
+            while (p && (int8_t)(cpu.s - p->s) > 0)
+                p = p->outer;
+            if (p)
+                klongjmp(p->again, 1);
+            klongjmp(top, TOP_GO_ON);
+        }
+    }
+    parked = here.outer;
+    depth = level - 1;
+}
+
+void machine_spend(uint32_t cycles)
+{
+    while (cycles) {
+        if (cpu_interrupted() && depth < MAX_DEPTH) {
+            uint16_t pc = cpu.pc;
+            uint8_t s = cpu.s;
+            cpu.service = 1;
+            cpu_step();
+            run_back(pc, s);
+            continue;
+        }
+        uint32_t n = mach_next - mach_clock - 1;    /* cycles in which nothing happens */
+        if (n >= cycles)
+            n = cycles - 1;
+        mach_clock += n;
+        cpu_read(cpu.pc);
+        cycles -= n + 1;
+        if (antic_frames != frames_done)
+            frame_end();
+    }
+}
+
+void machine_call(uint16_t addr)
+{
+    if (depth >= MAX_DEPTH)
+        return;
+    uint16_t pc = cpu.pc, ret = (uint16_t)(pc - 1);
+    uint8_t s = cpu.s;
+    cpu_push(ret >> 8);
+    cpu_push(ret & 0xFF);
+    cpu.pc = addr;
+    run_back(pc, s);
+}
+
+/* C code of the OS (the screen editor waiting for Ctrl+1, the printer...)
+ * waits for the next frame. */
+void machine_idle(void)
+{
+    int frame = antic_frames;
+    while (antic_frames == frame)
+        machine_spend(16);
 }
 
 int machine_run(const char *name, const uint8_t *data, uint32_t len)
@@ -312,31 +465,29 @@ int machine_run(const char *name, const uint8_t *data, uint32_t len)
     machine_active = 1;
     running = 1;
     exit_reason = MACHINE_EXIT;
-    budget = 0;
     keyq_head = keyq_tail = 0;
     break_pending = 0;
+    parked = 0;
+    depth = 0;
     cart_remove();
+    find_event();
     machine_hw_reset();
     sound_reset();
     video_machine_begin();
+    frames_done = antic_frames;
     xos_power_on(kind, data, len);
 
-    int r = ksetjmp(idle_escape);
-    if (r == 1)
+    int r = ksetjmp(top);
+    parked = 0;
+    depth = 0;
+    cpu.service = 0;
+    if (r == TOP_WARM)
         xos_warm();
-    else if (r == 2)
+    else if (r == TOP_POWER)
         machine_stop(MACHINE_POWER);
-    while (running) {
-        run_frame(1);
-        if (!running)
-            break;
-        wait_frame();
-        r = kbd_take_reset();
-        if (r == 1)
-            xos_warm();
-        else if (r == 2)
-            machine_stop(MACHINE_POWER);
-    }
+    machine_map();
+    while (running)
+        step();
 
     sound_reset();
     machine_active = 0;

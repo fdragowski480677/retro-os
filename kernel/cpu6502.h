@@ -2,7 +2,8 @@
  * the undocumented opcodes many games use.
  *
  * The CPU talks to the rest of the machine only through cpu_read() and
- * cpu_write(), which machine.c supplies. Opcode $02 followed by a byte is
+ * cpu_write() (bus.h), one call per machine cycle, so everything that
+ * happens on the bus happens on the right cycle. Opcode $02 followed by a byte is
  * a trap into the OS written in C (the "JAM" opcodes do nothing useful on
  * a real 6502, so no program depends on them). */
 #ifndef CPU6502_H
@@ -12,10 +13,10 @@
 struct cpu {
     uint16_t pc;
     uint8_t a, x, y, s, p;
-    int nmi_pending;          /* edge: serviced before the next instruction */
-    int irq_line;             /* level: serviced while I is clear */
-    int jammed;               /* hit a real JAM opcode */
-    long cycles;              /* cycles still to run in this time slice */
+    uint8_t nmi_pending;      /* an NMI edge was seen and not served yet */
+    uint8_t irq_line;         /* level: the sources that hold IRQ low */
+    uint8_t service;          /* an interrupt follows the present instruction */
+    uint8_t jammed;           /* hit a real JAM opcode */
 };
 
 #define FLAG_C 0x01
@@ -29,17 +30,23 @@ struct cpu {
 
 extern struct cpu cpu;
 
-uint8_t cpu_read(uint16_t addr);
-void cpu_write(uint16_t addr, uint8_t value);
 void cpu_trap(uint8_t number);          /* opcode $02 nn */
 
 /* The IRQ line is shared: it is low while any source holds it. */
 enum { IRQ_POKEY = 1, IRQ_PIA_A = 2, IRQ_PIA_B = 4 };
 void cpu_irq(int source, int asserted);
+void cpu_nmi(void);                     /* the NMI line goes low */
 
 void cpu_reset(void);                   /* PC from $FFFC */
-int  cpu_step(void);                    /* one instruction; returns cycles */
+void cpu_step(void);                    /* one instruction or interrupt sequence */
 void cpu_push(uint8_t v);
 uint8_t cpu_pull(void);
+
+/* Would an interrupt be taken now? Looked at before the last cycle of an
+ * instruction (and while RDY holds that cycle back). */
+static inline int cpu_interrupted(void)
+{
+    return cpu.nmi_pending || (cpu.irq_line && !(cpu.p & FLAG_I));
+}
 
 #endif

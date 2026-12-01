@@ -13,6 +13,9 @@ asm systest.asm SYSTEST.XEX
 asm hello.asm   HELLO.XEX
 asm input.asm   INPUT.XEX
 asm gfx.asm     GFX.XEX
+asm cycles.asm  CYCLES.XEX
+asm pixels.asm  PIXELS.XEX
+asm pause.asm   PAUSE.XEX
 asm boot.asm    BOOT.ATR atr
 asm cart.asm    CART.CAR car
 asm xegs.asm    xegs.rom raw
@@ -27,6 +30,7 @@ open('build/mt/LISTING.LST', 'wb').write(b'10 PRINT "LISTING RAN"\x9b20 END\x9b'
 EOF
 python3 tools/mkpack.py -o $D/test.pak $D/SYSTEST.XEX $D/HELLO.XEX $D/INPUT.XEX $D/GFX.XEX \
     $D/BOOT.ATR $D/CART.CAR $D/XEGS.CAR $D/LISTING.LST >/dev/null || exit 1
+python3 tools/mkpack.py -o $D/cycles.pak $D/CYCLES.XEX $D/PAUSE.XEX $D/PIXELS.XEX >/dev/null || exit 1
 export RETRO_PACK=$D/test.pak
 # the menu: A BOOT.ATR  B CART.CAR  C GFX.XEX  D HELLO.XEX  E INPUT.XEX
 #           F LISTING.LST  G SYSTEST.XEX  H XEGS.CAR
@@ -66,6 +70,46 @@ check '10 ? "KEPT"{RET}DOS{RET}G{WAIT 50}{RESET}{WAIT 10}{RET}LIST{RET}' '10 ? "
 check 'DIM A$(20):OPEN #1,6,0,"D:*.CAR":INPUT #1,A$:? A${RET}' 'CART    CAR 066'
 check 'OPEN #1,4,0,"D:NOFILE":? "X"{RET}'          'ERROR-   170'
 check 'OPEN #1,8,0,"D:NEW":? "X"{RET}'             'ERROR-   144'
+
+# cycle by cycle: timing, DMA, interrupts, collisions, banking
+RETRO_PACK=$D/cycles.pak
+check 'DOS{RET}A{WAIT 300}'                        'CYCLES 30 OK, 00 BAD'
+check 'DOS{RET}A{WAIT 300}'                        'OS RUNS IN RAM'
+
+# C code that waits: the OS's interrupts and RESET go on
+check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{CTRL-1}{WAIT 20}' 'STOPPED'
+check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{RESET}{WAIT 30}'  'LETTER: RUN IT'
+
+# pixels: colour clock (.5 = its right half), scan line, Atari colour
+pixels() {
+    run "$1" || { fail=$((fail+1)); return; }
+    if python3 host/mpixels.py "$OUT.png" build/gen/palette.c; then pass=$((pass+1)); else fail=$((fail+1)); fi
+}
+pixels 'DOS{RET}C{WAIT 20}' <<'LIST'
+# COLBK written in cycle 66 counts from colour clock 133
+132 36 56    133 36 C8
+# mode E, players over playfields (PRIOR 1)
+92 44 02     93 44 28     94 44 CA     95 44 94
+96 44 34     97 44 34     104 44 58    105 44 58    112 44 34   114 44 CA
+# playfields over players (PRIOR 4)
+96 52 34     97 52 28     98 52 CA     99 52 94     104 52 58   105 52 28
+# the fifth player: missiles show PF3, above all other playfields
+112 60 46    113 60 46    97 60 34
+# two players mix (PRIOR $20)
+100 68 7C    101 68 7C    97 68 34     104 68 58
+# no priority at all: PF0, PF1 mix with players 0, 1; the players hide PF2
+96 76 34     97 76 3C     98 76 FE     99 76 34
+# hi-res: the hue of PF2 (or of a player), the luminance of PF1
+80 84 9A     80.5 84 94   96 84 3A     96.5 84 34   47 84 02
+# GTIA modes 9, 10 (one colour clock later) and 11
+80 92 03     81 92 03     82 92 0F     83 92 0F     96 92 34    46 92 02
+80 100 46    81 100 58    82 100 58    83 100 46    84 100 46   46 100 34
+80 108 12    82 108 F2    46 108 00
+# mode 4: the third colour is PF2, or PF3 in inverse characters
+48 117 28    49 117 94    51 117 CA    129 117 46   128 117 28
+# fine scrolling by 3: the pattern starts at colour clock $23
+79 124 02    80 124 28    81 124 CA    82 124 94    48 124 28   47 124 02
+LIST
 
 rm -f "$OUT.png" "$OUT.txt" "$OUT.err"
 echo "machine: $pass passed, $fail failed"

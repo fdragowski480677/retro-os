@@ -386,6 +386,12 @@ static void os_init(int cold)
     vmem[IOCB + 10] = 0x0C;
     pokew_raw(IOCB + 6, bus_w(0xE406));     /* put vector, for fast output */
 
+    bus_write(0xD303, 0x3C);                /* PIA: port B all outputs, OS ROM on, */
+    bus_write(0xD301, 0xFF);                /* BASIC and self-test off */
+    bus_write(0xD303, 0x38);
+    bus_write(0xD301, 0xFF);
+    bus_write(0xD303, 0x3C);
+    bus_write(0xD302, 0x3C);                /* port A all inputs, motor off */
     bus_write(0xD20E, 0xC0);                /* IRQEN: BREAK and keyboard */
     bus_write(0xD20F, 0x03);                /* SKCTL */
     shadows_to_hardware();
@@ -716,6 +722,8 @@ static void cio_return(void)
 static void dev_trap(int dev, int op)
 {
     int n = (cpu.x >> 4) & 7, err = 0;
+    if (dev == DEV_E && cio_device(n) != 'E')
+        n = 0;                              /* programs call E: without an IOCB in X */
     uint8_t c = cpu.a;
     uint8_t spec[64];
     int len = 0;
