@@ -36,12 +36,20 @@ static inline void setf(uint8_t f, int on)
     cpu.p = on ? (cpu.p | f) : (cpu.p & ~f);
 }
 
+static int irq_sources;
+
+void cpu_irq(int source, int asserted)
+{
+    irq_sources = asserted ? irq_sources | source : irq_sources & ~source;
+    cpu.irq_line = irq_sources != 0;
+}
+
 void cpu_reset(void)
 {
     cpu.s = 0xFD;
     cpu.p = FLAG_I | FLAG_U;
     cpu.a = cpu.x = cpu.y = 0;
-    cpu.nmi_pending = cpu.irq_line = cpu.jammed = 0;
+    cpu.nmi_pending = cpu.jammed = 0;
     cpu.pc = rd16(0xFFFC);
 }
 

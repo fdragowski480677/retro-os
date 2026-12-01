@@ -15,6 +15,7 @@
 #include "xos.h"
 #include "antic.h"
 #include "atari.h"
+#include "cart.h"
 #include "cio.h"
 #include "cpu6502.h"
 #include "editor.h"
@@ -24,6 +25,8 @@
 #include "machine.h"
 #include "memmap.h"
 #include "pack.h"
+#include "pokey.h"
+#include "sio.h"
 
 uint8_t xos_rom[0x4000];
 extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
@@ -329,7 +332,7 @@ static void os_init(int cold)
     if (cold) {
         uint8_t top = 0xC0;
         if (media == MEDIA_CAR)
-            top = machine_cart_start() >> 8;
+            top = cart_start() >> 8;
         vmem[RAMSIZ] = top;
     }
     memmap_warm();                          /* colours, margins, CHBAS, RAMTOP... */
@@ -438,86 +441,38 @@ static int d_special(int n)
     }
 }
 
-/* ---- the disk drive: D1: holds the booted disk image --------------------- */
+/* ---- SIO ------------------------------------------------------------------- */
 
-static uint8_t *atr;                        /* image data after the 16-byte header */
-static uint32_t atr_bytes;
-static int atr_secsize, atr_sectors;
-
-static void atr_mount(const uint8_t *data, uint32_t len)
+static int sio_reply_len(const struct sio_req *r)
 {
-    atr = 0;
-    if (len < 16 || data[0] != 0x96 || data[1] != 0x02)
-        return;
-    uint32_t bytes = ((uint32_t)data[2] | (uint32_t)data[3] << 8 | (uint32_t)data[6] << 16) * 16;
-    if (bytes > len - 16)
-        bytes = len - 16;
-    atr = (uint8_t *)(data + 16);           /* writes go to the in-memory copy */
-    atr_bytes = bytes;
-    atr_secsize = data[4] | data[5] << 8;
-    if (atr_secsize != 256 && atr_secsize != 512)
-        atr_secsize = 128;
-    atr_sectors = atr_secsize == 128 ? (int)(bytes / 128)
-                : (int)(bytes < 384 ? bytes / 128 : 3 + (bytes - 384) / (uint32_t)atr_secsize);
-}
-
-/* where sector s starts, and its size; -1 if there is no such sector */
-static long atr_sector(int s, int *size)
-{
-    if (!atr || s < 1 || s > atr_sectors)
-        return -1;
-    long off;
-    if (atr_secsize == 128 || s <= 3) {
-        *size = 128;
-        off = (long)(s - 1) * 128;
-    } else {
-        *size = atr_secsize;
-        off = 384 + (long)(s - 4) * atr_secsize;
+    switch (r->cmd) {
+    case 0x52: return disk_sector_size(r->dev - 0x30) == 128 || (r->aux1 | r->aux2 << 8) <= 3
+                      ? 128 : disk_sector_size(r->dev - 0x30);
+    case 0x53: return 4;
+    default:   return 128;
     }
-    if (off + *size > (long)atr_bytes)
-        return -1;
-    return off;
 }
 
 static uint8_t sio(void)
 {
-    uint8_t dev = (uint8_t)(vmem[DDEVIC] + vmem[DUNIT] - 1);
-    uint8_t cmd = vmem[DCOMND];
-    uint16_t buf = peekw(DBUFLO), n = peekw(DBYTLO);
-    unsigned s = peekw(DAUX1);
-    if (dev != 0x31 || !atr)
-        return 138;                         /* nobody answers: timeout */
-    int size;
-    long off;
-    switch (cmd) {
-    case 0x52:                              /* read sector */
-        off = atr_sector((int)s, &size);
-        if (off < 0)
-            return 144;
-        for (int i = 0; i < size && i < n; i++)
-            bus_write((uint16_t)(buf + i), atr[off + i]);
-        return 1;
-    case 0x50: case 0x57:                   /* put / write sector */
-        off = atr_sector((int)s, &size);
-        if (off < 0)
-            return 144;
-        for (int i = 0; i < size && i < n; i++)
-            atr[off + i] = bus_read((uint16_t)(buf + i));
-        return 1;
-    case 0x53: {                            /* status */
-        uint8_t st[4] = { (uint8_t)(atr_secsize == 128 ? 0x10 : 0x30), 0xFF, 0xE0, 0x00 };
-        for (int i = 0; i < 4 && i < n; i++)
-            bus_write((uint16_t)(buf + i), st[i]);
-        return 1;
-    }
-    case 0x21: case 0x22:                   /* format */
-        memset(atr, 0, atr_bytes);
-        for (int i = 0; i < n && i < 128; i++)
-            bus_write((uint16_t)(buf + i), 0xFF);
-        return 1;
-    default:
-        return 139;                         /* device NAK */
-    }
+    static uint8_t buf[65536];
+    struct sio_req r;
+    r.dev = (uint8_t)(vmem[DDEVIC] + vmem[DUNIT] - 1);
+    r.cmd = vmem[DCOMND];
+    r.aux1 = vmem[DAUX1];
+    r.aux2 = vmem[DAUX2];
+    r.dir = vmem[DSTATS];
+    r.len = peekw(DBYTLO);
+    r.data = buf;
+    uint16_t at_ = peekw(DBUFLO);
+    int out = r.cmd == 0x50 || r.cmd == 0x57;
+    for (int i = 0; i < r.len; i++)
+        buf[i] = out ? bus_read((uint16_t)(at_ + i)) : 0;
+    uint8_t st = sio_command_frame(&r);
+    if (st == 1 && !out)
+        for (int i = 0; i < r.len && i < sio_reply_len(&r); i++)
+            bus_write((uint16_t)(at_ + i), buf[i]);
+    return st;
 }
 
 static void sio_trap(void)
@@ -537,7 +492,7 @@ static void dskinv_trap(void)
         pokew_raw(DBYTLO, 4);
     } else {
         unsigned s = peekw(DAUX1);
-        pokew_raw(DBYTLO, (uint16_t)((s > 3 && atr_secsize != 128) ? atr_secsize : 128));
+        pokew_raw(DBYTLO, (uint16_t)(s > 3 ? disk_sector_size(vmem[DUNIT]) : 128));
     }
     sio_trap();
 }
@@ -1131,14 +1086,11 @@ static void start_xex(void)
 
 static void start_atr(void)
 {
-    atr_mount(media_data, media_len);
-    int size;
-    long off = atr_sector(1, &size);
-    if (off < 0) {
+    uint8_t s1[512], sec[512];
+    if (!disk_read(1, 1, s1)) {
         machine_stop(MACHINE_EXIT);
         return;
     }
-    const uint8_t *s1 = atr + off;
     int nsec = s1[1] ? s1[1] : 256;
     uint16_t load = (uint16_t)(s1[2] | s1[3] << 8);
     vmem[DFLAGS] = s1[0];
@@ -1146,11 +1098,10 @@ static void start_atr(void)
     pokew_raw(BOOTAD, load);
     pokew_raw(DOSINI, (uint16_t)(s1[4] | s1[5] << 8));
     for (int i = 0; i < nsec; i++) {
-        off = atr_sector(1 + i, &size);
-        if (off < 0)
+        if (!disk_read(1, 1 + i, sec))
             break;
         for (int j = 0; j < 128; j++)
-            bus_write((uint16_t)(load + 128 * i + j), atr[off + j]);
+            bus_write((uint16_t)(load + 128 * i + j), sec[j]);
     }
     boot_phase = 1;
     call6502((uint16_t)(load + 6), a_bootret);
@@ -1220,7 +1171,7 @@ int xos_media_kind(const char *name, const uint8_t *data, uint32_t len)
     if (len >= 16 && data[0] == 0x96 && data[1] == 0x02)
         return MEDIA_ATR;
     if (len >= 16 && !memcmp(data, "CART", 4))
-        return machine_cart_type(data[7], len - 16) ? MEDIA_CAR : -1;
+        return cart_type_supported(data[7], len - 16) ? MEDIA_CAR : -1;
     if (len >= 6 && data[0] == 0xFF && data[1] == 0xFF)
         return MEDIA_XEX;
     if (!strcmp(ext, "ROM") && (len == 8192 || len == 16384))
@@ -1247,13 +1198,13 @@ void xos_power_on(int kind, const uint8_t *data, uint32_t len)
     machine_hw_reset();
     if (kind == MEDIA_CAR) {
         if (!memcmp(data, "CART", 4))
-            machine_insert_cart(data + 16, len - 16, data[7]);
+            cart_insert(data + 16, len - 16, data[7]);
         else
-            machine_insert_cart(data, len, len == 8192 ? 1 : 2);
+            cart_insert(data, len, len == 8192 ? 1 : 2);
     }
-    atr = 0;
+    disk_eject(1);
     if (kind == MEDIA_ATR)
-        atr_mount(data, len);
+        disk_mount(1, (uint8_t *)data, len);
     os_init(1);
     cpu_start_state();
     switch (kind) {

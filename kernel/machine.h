@@ -28,9 +28,21 @@ uint8_t bus_read(uint16_t addr);
 void bus_write(uint16_t addr, uint8_t v);
 void machine_stop(int reason);
 void machine_hw_reset(void);
-int  machine_cart_type(int type, uint32_t len);   /* 1 if supported */
-void machine_insert_cart(const uint8_t *data, uint32_t len, int type);
-uint16_t machine_cart_start(void);                /* lowest cartridge address */
-extern uint8_t pokey_irqst, pokey_irqen, pokey_kbcode;
+
+/* Time. mach_clock counts machine cycles (1.77 MHz) and wraps; compare
+ * with (int32_t)(a - b). A chip asks to be called at an exact cycle; one
+ * event of each kind can be pending. */
+extern uint32_t mach_clock;
+enum mach_event {
+    EV_TIMER1, EV_TIMER2, EV_TIMER4,    /* pokey.c */
+    EV_SEROUT, EV_SERIN, EV_KEYSCAN, EV_POT, EV_POKEY,
+    EV_SIO, EV_SIO2, EV_TAPE,           /* sio.c */
+    EV_COUNT
+};
+void mach_schedule(int ev, uint32_t when, void (*fn)(void));
+void mach_cancel(int ev);
+
+int machine_line(void);                 /* scan line being drawn, 0-311 */
+int machine_cycle_x(void);              /* machine cycle on it, 0-113 */
 
 #endif

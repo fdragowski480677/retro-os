@@ -33,6 +33,10 @@ uint8_t cpu_read(uint16_t addr);
 void cpu_write(uint16_t addr, uint8_t value);
 void cpu_trap(uint8_t number);          /* opcode $02 nn */
 
+/* The IRQ line is shared: it is low while any source holds it. */
+enum { IRQ_POKEY = 1, IRQ_PIA_A = 2, IRQ_PIA_B = 4 };
+void cpu_irq(int source, int asserted);
+
 void cpu_reset(void);                   /* PC from $FFFC */
 int  cpu_step(void);                    /* one instruction; returns cycles */
 void cpu_push(uint8_t v);
