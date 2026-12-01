@@ -5,6 +5,7 @@
 #include "io.h"
 #include "keyboard.h"
 #include "memmap.h"
+#include "sb.h"
 #include "sound.h"
 
 #define PIT_HZ  1193182u
@@ -23,6 +24,7 @@ static void timer_irq(struct regs *r)
     (void)r;
     ticks++;
     sound_tick(ticks);
+    sb_tick();
     if (++vbi_divider == TICK_HZ / 50) {
         vbi_divider = 0;
         memmap_vbi();

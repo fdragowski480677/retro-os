@@ -3,11 +3,11 @@
 #   make            build build/os.img (a bootable hard-disk image), with the
 #                   program files from games/ and samples/ as disk D1:
 #   make run        boot it in QEMU
-#   make run-sound  ... with the PC speaker routed to your sound card
+#   make run-sound  ... with a Sound Blaster (AUDIO=alsa, sdl... picks the driver)
 #   make debug      QEMU waits for gdb on :1234 (see README)
 #   make sim        build the host simulator (no QEMU needed)
 #   make shots      render screenshots of a few demo sessions into build/
-#   make test       floating point tests + BASIC and 6502 machine tests in the simulator
+#   make test       floating point, BASIC, 6502 machine and sound tests
 #   make cputest    the 6502 functional test (needs build/ext/6502_functional_test.bin)
 #   make clean
 
@@ -16,6 +16,7 @@ LD      := ld
 OBJCOPY := objcopy
 PYTHON  := python3
 QEMU    := qemu-system-i386
+AUDIO   := pa
 
 BUILD := build
 
@@ -33,7 +34,7 @@ KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
               $(patsubst $(BUILD)/gen/%.c,$(BUILD)/kernel/gen_%.o,$(GEN_C))
 
 # The simulator runs everything except the code that talks to real hardware.
-SIM_SRC := host/sim.c $(filter-out kernel/kmain.c kernel/idt.c kernel/timer.c,$(KERNEL_C)) $(GEN_C)
+SIM_SRC := host/sim.c $(filter-out kernel/kmain.c kernel/idt.c kernel/timer.c kernel/sb.c,$(KERNEL_C)) $(GEN_C)
 
 .PHONY: all run run-sound debug sim sim-asan shots test fptest cputest clean
 all: $(BUILD)/os.img
@@ -91,7 +92,7 @@ run: $(BUILD)/os.img
 
 run-sound: $(BUILD)/os.img
 	$(QEMU) -drive format=raw,file=$< \
-	        -audiodev pa,id=snd0 -machine pcspk-audiodev=snd0
+	        -audiodev $(AUDIO),id=snd0 -machine pcspk-audiodev=snd0 -device sb16,audiodev=snd0
 
 debug: $(BUILD)/os.img
 	$(QEMU) -drive format=raw,file=$< -s -S
@@ -134,10 +135,17 @@ shots: $(BUILD)/sim
 	$(BUILD)/sim @host/demo.txt $(BUILD)/shot-demo.png
 	$(BUILD)/sim @host/graphics.txt $(BUILD)/shot-graphics.png
 
-test: $(BUILD)/sim $(BUILD)/fptest
+$(BUILD)/sndtest: host/sndtest.c kernel/pokeysnd.c kernel/pokeysnd.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -Ikernel -o $@ host/sndtest.c kernel/pokeysnd.c
+
+test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest
+	$(BUILD)/sndtest
 	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim
 	sh host/mtest.sh $(BUILD)/sim
+	sh host/stest.sh $(BUILD)/sim
 
 clean:
 	rm -rf $(BUILD)

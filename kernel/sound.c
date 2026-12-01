@@ -1,6 +1,7 @@
 #include "sound.h"
 #include "arch.h"
 #include "io.h"
+#include "pokeysnd.h"
 
 #define PIT_HZ    1193182u
 #define POKEY_64K 63337u        /* PAL: 1.773447 MHz / 28 */
@@ -10,6 +11,44 @@ static uint8_t audf[4], audc[4], audctl;
 static volatile int effect_active;
 static volatile uint32_t effect_end;
 static uint32_t noise = 1;
+
+/* ---- sampled output ---------------------------------------------------- */
+
+#define FIFO     4096u          /* a power of two */
+#define FIFO_MAX 1764u          /* 80 ms: more would be an audible delay */
+#define FRAME_LINES   312
+#define FRAME_SAMPLES (POKEYSND_RATE / 50)
+
+static int pcm;
+static uint8_t fifo[FIFO];
+static uint32_t fifo_rd, fifo_wr, line_acc;
+
+void sound_use_pcm(void) { pcm = 1; }
+
+void sound_line(void)
+{
+    if (!pcm)
+        return;
+    line_acc += FRAME_SAMPLES;
+    uint32_t n = line_acc / FRAME_LINES;
+    line_acc %= FRAME_LINES;
+    uint32_t flags = irq_save();        /* the timer IRQ renders too */
+    while (n-- && fifo_wr - fifo_rd < FIFO_MAX)
+        pokeysnd_render(&fifo[fifo_wr++ % FIFO], 1);
+    irq_restore(flags);
+}
+
+void sound_pull(uint8_t *out, int n)
+{
+    while (n > 0 && fifo_rd != fifo_wr) {
+        *out++ = fifo[fifo_rd++ % FIFO];
+        n--;
+    }
+    if (n > 0)
+        pokeysnd_render(out, n);
+}
+
+/* ---- the PC speaker ---------------------------------------------------- */
 
 static void speaker(uint32_t hz)
 {
@@ -43,7 +82,7 @@ static uint32_t current_voice(int *pure)
 
 static void update(void)
 {
-    if (effect_active)
+    if (pcm || effect_active)
         return;
     int pure = 1;
     speaker(current_voice(&pure));
@@ -57,6 +96,10 @@ void sound_reset(void)
     uint32_t flags = irq_save();
     effect_active = 0;
     speaker(0);
+    if (pcm) {
+        pokeysnd_reset();
+        fifo_rd = fifo_wr;
+    }
     irq_restore(flags);
 }
 
@@ -69,6 +112,8 @@ void sound_poke(int reg, uint8_t v)
     else
         audf[reg >> 1] = v;
     uint32_t flags = irq_save();
+    if (pcm)
+        pokeysnd_write(reg, v);
     update();
     irq_restore(flags);
 }
@@ -76,9 +121,13 @@ void sound_poke(int reg, uint8_t v)
 static void effect(uint32_t hz, uint32_t ms)
 {
     uint32_t flags = irq_save();
-    effect_active = 1;
-    effect_end = timer_ticks() + ms;
-    speaker(hz);
+    if (pcm) {
+        pokeysnd_beep(hz, ms);
+    } else {
+        effect_active = 1;
+        effect_end = timer_ticks() + ms;
+        speaker(hz);
+    }
     irq_restore(flags);
 }
 
@@ -87,6 +136,8 @@ void sound_bell(void)  { effect(800, 120); }
 
 void sound_tick(uint32_t now)
 {
+    if (pcm)
+        return;
     if (effect_active) {
         if ((int32_t)(now - effect_end) < 0)
             return;

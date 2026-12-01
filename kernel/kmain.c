@@ -13,6 +13,7 @@
 #include "keyboard.h"
 #include "memmap.h"
 #include "pack.h"
+#include "sb.h"
 #include "video.h"
 
 static kjmp_buf restart;
@@ -35,6 +36,7 @@ void kmain(void)
     timer_init();
     kbd_init();
     pack_init();                        /* the program files of D1: */
+    sb_init();
     cpu_sti();
 
     int how = ksetjmp(restart);         /* 0 = power on, 1 = RESET, 2 = cold start */

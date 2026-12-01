@@ -20,6 +20,7 @@
  *              11 left, 7 right (combinations allowed)
  *   {TRIG n}   fire button: 1 pressed, 0 released
  *
+ * $RETRO_WAV names a .wav file to record the sound to.
  * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. While a 6502
  * program runs, the script goes on frame by frame; it should end with a
  * {WAIT n} to let the program run before the final screenshot.
@@ -39,6 +40,8 @@
 #include "machine.h"
 #include "memmap.h"
 #include "pack.h"
+#include "pokeysnd.h"
+#include "sound.h"
 #include "antic.h"
 #include "video.h"
 
@@ -82,9 +85,61 @@ static unsigned long statements;
 uint32_t timer_ticks(void) { return fake_ms; }
 void kbd_update_leds(void) {}
 
+/* ---- sound: 1/50 s of samples per frame, into $RETRO_WAV ----------------- */
+
+static FILE *wav;
+static uint32_t wav_bytes;
+
+static void wav_header(void)
+{
+    uint8_t h[44] = "RIFF....WAVEfmt ";
+    const uint32_t fields[][3] = {          /* offset, value, bytes */
+        { 4, 36 + wav_bytes, 4 }, { 16, 16, 4 }, { 20, 1, 2 }, { 22, 1, 2 },
+        { 24, POKEYSND_RATE, 4 }, { 28, POKEYSND_RATE, 4 }, { 32, 1, 2 },
+        { 34, 8, 2 }, { 40, wav_bytes, 4 },
+    };
+    memcpy(h + 36, "data", 4);
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++)
+        for (uint32_t b = 0; b < fields[i][2]; b++)
+            h[fields[i][0] + b] = (uint8_t)(fields[i][1] >> (8 * b));
+    rewind(wav);
+    fwrite(h, 1, sizeof h, wav);
+}
+
+static void wav_close(void)
+{
+    wav_header();
+    fclose(wav);
+}
+
+static void wav_open(void)
+{
+    const char *path = getenv("RETRO_WAV");
+    if (!path)
+        return;
+    wav = fopen(path, "wb");
+    if (!wav) {
+        perror(path);
+        exit(1);
+    }
+    wav_header();
+    sound_use_pcm();
+    atexit(wav_close);
+}
+
+static void wav_frame(void)
+{
+    uint8_t buf[POKEYSND_RATE / 50];
+    if (!wav)
+        return;
+    sound_pull(buf, sizeof buf);
+    wav_bytes += (uint32_t)fwrite(buf, 1, sizeof buf, wav);
+}
+
 static void frame(void)                     /* one vertical blank */
 {
     fake_ms += 20;
+    wav_frame();
     memmap_vbi();
     memmap_service();
 }
@@ -379,6 +434,7 @@ void sim_machine_frame(void)
 {
     static unsigned long frames;
     fake_ms += 20;
+    wav_frame();
     if (++frames > 500000UL) {
         fprintf(stderr, "sim: 6502 program still running after 500000 frames\n");
         finish();
@@ -467,6 +523,7 @@ int main(int argc, char **argv)
     if (n > 4 && !strcmp(out_base + n - 4, ".png"))
         out_base[n - 4] = 0;
 
+    wav_open();
     sim_kbd_init();
     pack_init();
     video_init();
