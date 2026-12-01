@@ -9,6 +9,7 @@
 #include "machine.h"
 #include "cpu6502.h"
 #include "pokey.h"
+#include "pokeypoly.h"
 #include "pokeytim.h"
 #include "sio.h"
 #include "sound.h"
@@ -44,7 +45,6 @@ void cpu_irq(int source, int asserted)
 void sound_poke(int reg, uint8_t v) { (void)reg; (void)v; }
 int kbd_key_down(void) { return 0; }
 int kbd_shift(void) { return 0; }
-uint8_t atari_random(void) { return 0; }
 
 /* go to cycle t: everything due at its start has happened */
 static void at(uint32_t t)
@@ -522,6 +522,81 @@ static void test_random(int audctl_mask, int joined, int skctl_mask, int audf_ma
     checks++;
 }
 
+/* ---- polynomial counters -------------------------------------------------- */
+
+static void test_poly(void)
+{
+    /* values the real chip gives, so many cycles after the write to SKCTL */
+    init_at_T(0x80);
+    wr(0, SKCTL, 3);
+    expect(rd(4, RANDOM) == 0x1F, "9 bit, +4: %02X", pokey_read(RANDOM));
+    expect(rd(114, RANDOM) == 0x95, "9 bit, +114: %02X", pokey_read(RANDOM));
+    wr(114, SKCTL, 0);
+    expect(rd(118, RANDOM) == 0xE9, "9 bit, hot stop: %02X", pokey_read(RANDOM));
+    expect(rd(122, RANDOM) != 0xFF, "9 bit, 8 cycles after the stop");
+    expect(rd(123, RANDOM) == 0xFF, "9 bit, 9 cycles after the stop: %02X", pokey_read(RANDOM));
+    init_at_T(0);
+    wr(0, SKCTL, 3);
+    expect(rd(114, RANDOM) == 0x08, "17 bit, +114: %02X", pokey_read(RANDOM));
+    wr(114, SKCTL, 0);
+    expect(rd(118, RANDOM) == 0xF0, "17 bit, hot stop: %02X", pokey_read(RANDOM));
+    expect(rd(200, RANDOM) == 0xFF, "RANDOM in init mode");
+    /* once a line in 9-bit mode: 00 DF EE 16 B9 is part of it */
+    init_at_T(0x80);
+    wr(0, SKCTL, 3);
+    uint8_t seq[516];
+    for (int i = 0; i < 516; i++)
+        seq[i] = (uint8_t)rd(114 * (i + 1), RANDOM);
+    int found = 0;
+    for (int i = 0; i + 5 <= 516; i++)
+        found |= !memcmp(seq + i, "\x00\xDF\xEE\x16\xB9", 5);
+    expect(found, "RANDOM once a line");
+
+    /* against the shift register, step by step, with everything changing */
+    init_at_T(0);
+    wr(0, SKCTL, 3);
+    uint32_t v = POLY_INIT, t = T;
+    int nine = 0, init = 0;
+    for (int i = 0; i < 20000; i++) {
+        uint32_t gap = rnd(10) ? rnd(60) : rnd(3000);
+        for (uint32_t k = 0; k < gap; k++) {
+            uint32_t in = init ? 1 : nine ? (v >> 8 ^ v >> 13) & 1 : (v ^ v >> 5) & 1;
+            v = v >> 1 | in << 16;
+        }
+        t += gap;
+        at(t);
+        if (pokey_read(RANDOM) != (v >> 8 & 0xFF)) {
+            expect(0, "RANDOM %02X, the shift register %02X (step %d)", pokey_read(RANDOM), v >> 8 & 0xFF, i);
+            break;
+        }
+        if (!rnd(50))
+            pokey_write(AUDCTL, (nine = (int)rnd(2)) ? 0x80 : 0);
+        if (!rnd(50))
+            pokey_write(SKCTL, (init = !rnd(4)) ? 0 : 3);
+    }
+    /* a full period, and a long sleep */
+    init_at_T(0);
+    wr(0, SKCTL, 3);
+    v = (uint32_t)rd(5, RANDOM) << 8 | (uint32_t)rd(10, RANDOM);
+    uint32_t w = (uint32_t)rd(131076, RANDOM) << 8 | (uint32_t)rd(131081, RANDOM);
+    expect(v == w, "17 bit counter: period");
+    static uint8_t is17[131072];
+    struct poly p = { POLY_INIT, 0 };
+    int distinct = 0;
+    for (uint32_t i = 0; i < 131071; i++) {
+        poly_run(&p, i, 0, 0);
+        distinct += !is17[p.v & 0x1FFFF];
+        is17[p.v & 0x1FFFF] = 1;
+    }
+    expect(distinct == 131071, "17 bit counter: %d states", distinct);
+    struct poly q = { 0x12345, 0 };
+    poly_run(&q, 7 * 511 + 100, 0, 1);
+    struct poly r = { 0x12345, 0 };
+    for (uint32_t i = 1; i <= 7 * 511 + 100; i++)
+        poly_run(&r, i, 0, 1);
+    expect(q.v == r.v, "9 bit counter: long gap");
+}
+
 int main(void)
 {
     mach_clock = 0xFFFFF000u;               /* the clock wraps in the middle */
@@ -529,6 +604,7 @@ int main(void)
     test_slow_clocks();
     test_two_tone();
     test_irq();
+    test_poly();
     for (int i = 0; i < 20; i++) {
         test_random(0x61, 0, 0, 20);
         test_random(0x60, 0, 0, 255);

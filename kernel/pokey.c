@@ -3,14 +3,15 @@
 #include "cpu6502.h"
 #include "keyboard.h"
 #include "machine.h"
-#include "memmap.h"
+#include "pokeypoly.h"
 #include "pokeytim.h"
 #include "sound.h"
 #include "lib.h"
 
 uint8_t pokey_irqst = 0xFF, pokey_irqen, pokey_kbcode = 0xFF;
 static struct pokeytim tim;
-static uint8_t skctl;
+static struct poly poly;
+static uint8_t audctl, skctl;
 static int vkey_frames;                 /* a delivered key counts as held */
 
 /* ---- interrupts ----------------------------------------------------------- */
@@ -95,6 +96,19 @@ static void timer_write(int r, uint8_t v)
     schedule();
 }
 
+/* ---- random numbers ------------------------------------------------------- */
+
+static void poly_sync(void)
+{
+    poly_run(&poly, mach_clock, !(skctl & 3), audctl & 0x80);
+}
+
+uint8_t pokey_random(void)
+{
+    poly_sync();
+    return (uint8_t)(poly.v >> 8);
+}
+
 /* ---- registers ------------------------------------------------------------ */
 
 void pokey_reset(void)
@@ -109,16 +123,23 @@ void pokey_reset(void)
     for (int r = 0; r < 9; r++)
         sound_poke(r, 0);
     vkey_frames = 0;
+    audctl = 0;
     skctl = 3;
+    poly.v = POLY_INIT;
+    poly.t = mach_clock;
     timer_write(15, skctl);
 }
-
-uint8_t pokey_random(void) { return atari_random(); }
 
 void pokey_write(int r, uint8_t v)
 {
     switch (r) {
-    case 0: case 2: case 4: case 6: case 8:
+    case 0: case 2: case 4: case 6:
+        sound_poke(r, v);
+        timer_write(r, v);
+        break;
+    case 8:
+        poly_sync();
+        audctl = v;
         sound_poke(r, v);
         timer_write(r, v);
         break;
@@ -137,6 +158,7 @@ void pokey_write(int r, uint8_t v)
         break;
     case 0xF:
         sync();
+        poly_sync();
         skctl = v;
         timer_write(r, v);
         break;
@@ -150,7 +172,7 @@ uint8_t pokey_read(int r)
         return 228;                         /* paddles at rest */
     case 8:   return 0;
     case 9:   return pokey_kbcode;
-    case 0xA: return (skctl & 3) ? pokey_random() : 0xFF;
+    case 0xA: return pokey_random();
     case 0xE: return pokey_irqst;
     case 0xF: {
         uint8_t s = 0xFF;
@@ -178,6 +200,8 @@ void pokey_frame(void)
     if (vkey_frames)
         vkey_frames--;
     timer_event();
+    if (mach_clock - poly.t > 1u << 30)
+        poly_sync();                    /* before the clock has gone round */
 }
 
 void pokey_serial_in(uint8_t byte, unsigned cycles_per_bit)
