@@ -10,7 +10,7 @@
 
 void sound_reset(void);                    /* silence */
 void sound_poke(int reg, uint8_t value);   /* 0-8 = AUDF1..AUDCTL, or SND_... */
-void sound_console(int level);             /* GTIA's console speaker */
+void sound_console(int level);             /* GTIA's console speaker: CONSOL bit 3 */
 void sound_click(void);                    /* key click */
 void sound_bell(void);                     /* the console buzzer */
 void sound_tick(uint32_t now_ms);          /* 1000 Hz, from the timer IRQ */

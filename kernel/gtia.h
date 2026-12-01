@@ -30,7 +30,4 @@ void gtia_line_end(void);               /* the beam is at the end of a line */
 extern uint8_t gtia_gractl;
 extern uint8_t gtia_border;             /* COLBK, for what is outside the picture */
 
-/* the console speaker moved to level 0 or 1 (CONSOL bit 3) */
-void sound_console(int level);
-
 #endif

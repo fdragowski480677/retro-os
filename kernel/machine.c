@@ -33,7 +33,6 @@ int  machine_ntsc(void)       { return ntsc; }
 
 __attribute__((weak)) int kbd_stick2(void)   { return 15; }
 __attribute__((weak)) int kbd_trigger2(void) { return 0; }
-__attribute__((weak)) void sound_console(int level) { (void)level; }
 
 /* ---- memory ----------------------------------------------------------------- */
 

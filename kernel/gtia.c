@@ -20,6 +20,7 @@
 #include "cart.h"
 #include "keyboard.h"
 #include "machine.h"
+#include "sound.h"
 #include "video.h"
 #include "lib.h"
 
@@ -463,6 +464,7 @@ void gtia_reset(void)
     drawn = queued = window = delay = hires_on = 0;
     colors_changed = gtia_changed = 1;
     choose_table();
+    sound_console(0);
 }
 
 void gtia_write(int reg, uint8_t v)
