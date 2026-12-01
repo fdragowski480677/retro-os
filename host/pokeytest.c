@@ -512,7 +512,7 @@ static void test_random(int audctl_mask, int joined, int skctl_mask, int audf_ma
                 nv.held = !(v & 3);
                 break;
             default:
-                x.listen = v & 15;
+                ptim_listen(&x, v & 15, now);
             }
         }
         if (!rnd(20)) {

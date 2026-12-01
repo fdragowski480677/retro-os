@@ -1,178 +1,363 @@
 /* pokeysnd.c - POKEY sound synthesis (see pokeysnd.h). */
 #include "pokeysnd.h"
+#include "pokeypoly.h"
+#include "pokeytim.h"
 #include "lib.h"
 
-#define CLOCK 1773447u                  /* PAL machine cycle rate */
-
-static uint8_t audf[4], audc[4], audctl;
-
-static struct {
-    int32_t period;                     /* cycles between counter underflows */
-    int32_t cnt;                        /* cycles to the next underflow (x 256) */
-    uint8_t out;                        /* output flip-flop */
-    uint8_t active;
-} ch[4];
-static uint8_t hp[2];                   /* high-pass filter latches (ch 1, 2) */
-
-/* the polynomial counters, as bit sequences */
-static uint8_t poly4[15], poly5[31], poly9[511];
-static uint8_t poly17[(131071 + 7) / 8];
-static uint32_t now;                    /* cycle counter, for the polys */
+static struct pokeytim tim;
+static struct poly poly;
+static uint8_t audc[4];
+static uint8_t out;                     /* the flip-flops, bit i = channel i + 1 */
+static uint8_t hp;                      /* the filters' flip-flops (channels 1, 2) */
+static uint8_t only;                    /* channels in volume-only mode */
+static uint32_t poly_zero;              /* a cycle where the 4- and 5-bit counters begin */
+static uint32_t pos;                    /* drawn up to this cycle */
 static int ready;
 
-static uint32_t step_frac, step_acc;    /* cycles per sample, 24.8 fixed point */
-static int32_t dc_prev, dc_out;         /* DC blocker */
+static int after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+
+/* ---- from levels to samples ------------------------------------------------- */
+
+#define FULL 30000                      /* four channels at volume 15 */
+#define SPEAKER 6000
+
+/* A 64-tap low-pass at 20 kHz (windowed sinc), one half: it is symmetric. */
+static const int16_t fir[32] = {
+    -5, 5, 21, 33, 29, 2, -44, -84, -89, -40, 57, 158, 202, 140, -28, -238,
+    -379, -344, -96, 288, 629, 716, 415, -235, -987, -1452, -1240, -142, 1749, 4020, 6059, 7264,
+};
+
+static int level;                       /* what POKEY puts out now, 0..FULL */
+static uint32_t pace;                   /* units (1/4096 cycle) per short sample */
+static uint32_t step, recip;            /* ... of the current one; 2^32 / step */
+static uint32_t room, acc;              /* the current one: units to go, sum so far */
+static int32_t delay[512];              /* short samples, the last 64 up to delay_n */
+static unsigned delay_n = 64, quarter, quiet;
+static int32_t cap1, cap2;              /* charge of the amplifiers' capacitors */
+static int extra;                       /* speaker or beep: other sources than POKEY */
+static int speaker;
 static unsigned beep_step, beep_left, beep_phase;
 
-static void make_poly(uint8_t *bits, int n, int len, int tap, int packed)
+static int16_t fifo[POKEYSND_FIFO];
+static uint32_t fifo_rd, fifo_wr;
+
+static void put(int32_t x)
 {
-    uint32_t r = 1;
-    for (int i = 0; i < len; i++) {
-        int b = r & 1;
-        if (packed) {
-            if (b) bits[i >> 3] |= (uint8_t)(1 << (i & 7));
-        } else
-            bits[i] = (uint8_t)b;
-        uint32_t fb = ((r >> 0) ^ (r >> (n - tap))) & 1;
-        r = (r >> 1) | (fb << (n - 1));
+    if (fifo_wr - fifo_rd < POKEYSND_FIFO)
+        fifo[fifo_wr++ % POKEYSND_FIFO] = (int16_t)x;
+}
+
+static int32_t sample(void)             /* the delay line -> one output sample */
+{
+    const int32_t *a = &delay[delay_n - 64], *b = &delay[delay_n - 1];
+    int32_t sum = 0;
+    if (quiet < 64)
+        for (int i = 0; i < 32; i++)
+            sum += fir[i] * (*a++ + *b--);
+    sum = (sum + 0x4000) >> 15;
+    /* the second amplifier: 25 ms, and it clips, below sooner than above */
+    int32_t d = sum * 4096 - cap2;
+    cap2 += (d >> 10) - (d >> 14);
+    sum -= (cap2 + 2048) >> 12;
+    if (sum > FULL * 65 / 100)
+        sum = FULL * 65 / 100;
+    if (sum < -FULL / 2)
+        sum = -FULL / 2;
+    put(sum * 13 / 8);
+    return sum;
+}
+
+static void short_sample(int32_t x)
+{
+    /* the first amplifier's coupling capacitor: 2.6 ms */
+    int32_t d = x * 4096 - cap1, to = (d >> 9) + (d >> 12);
+    cap1 += to;
+    x -= (cap1 + 2048) >> 12;
+    if (extra) {
+        x += speaker;
+        if (beep_left) {
+            beep_left--;
+            beep_phase += beep_step;
+            x += beep_phase & 0x8000 ? SPEAKER : 0;
+        }
+    }
+    if (delay_n == sizeof delay / sizeof delay[0]) {
+        memcpy(delay, delay + delay_n - 63, 63 * sizeof delay[0]);
+        delay_n = 63;
+    }
+    delay[delay_n++] = x;
+    quiet = x || to ? 0 : quiet + 1;
+    if (++quarter == 4) {
+        quarter = 0;
+        if (sample())
+            quiet = quiet < 64 ? quiet : 63;
     }
 }
 
-static void recalc(void)
+/* the output keeps its level until cycle t */
+static void draw(uint32_t t)
 {
-    int base = (audctl & 1) ? 114 : 28;
-    int32_t p[4];
-    p[0] = (audctl & 0x40) ? audf[0] + 4 : (audf[0] + 1) * base;
-    p[1] = (audf[1] + 1) * base;
-    p[2] = (audctl & 0x20) ? audf[2] + 4 : (audf[2] + 1) * base;
-    p[3] = (audf[3] + 1) * base;
-    if (audctl & 0x10) {                /* 1+2 joined: channel 1 is only a prescaler */
-        int32_t n = audf[1] << 8 | audf[0];
-        p[1] = (audctl & 0x40) ? n + 7 : (n + 1) * base;
-    }
-    if (audctl & 0x08) {
-        int32_t n = audf[3] << 8 | audf[2];
-        p[3] = (audctl & 0x20) ? n + 7 : (n + 1) * base;
-    }
-    for (int i = 0; i < 4; i++) {
-        ch[i].period = p[i];
-        int silent_join = (i == 0 && (audctl & 0x10)) || (i == 2 && (audctl & 0x08));
-        ch[i].active = (audc[i] & 15) && !silent_join;
-        if (ch[i].cnt > p[i] * 256)
-            ch[i].cnt = p[i] * 256;
+    while (pos != t) {
+        uint32_t n = t - pos < 0x8000 ? t - pos : 0x8000, units = n << 12;
+        pos += n;
+        while (units >= room) {
+            uint32_t sum = acc + (uint32_t)level * room;
+            short_sample((int32_t)((uint64_t)sum * recip >> 32));
+            units -= room;
+            acc = 0;
+            if (step != pace) {
+                step = pace;
+                recip = 0xFFFFFFFFu / step + 1;
+            }
+            room = step;
+            if (quiet > 64 && !quarter && !extra)   /* nothing moves: no need to add it up */
+                for (; units >= 4 * step; units -= 4 * step)
+                    put(0);
+        }
+        acc += (uint32_t)level * units;
+        room -= units;
     }
 }
+
+void pokeysnd_pace(uint32_t p)          /* per sample / 1024 = per quarter / 4096 */
+{
+    pace = p;
+}
+
+int pokeysnd_ready(void) { return (int)(fifo_wr - fifo_rd); }
+
+void pokeysnd_take(int16_t *o, int n)
+{
+    while (n-- > 0)
+        *o++ = fifo[fifo_rd++ % POKEYSND_FIFO];
+}
+
+/* ---- the mixer -------------------------------------------------------------- */
+
+/* The volume bits of a channel are worth 12, 26, 56 and 112 (10 mV): not
+ * quite 1:2:4:8. Four channels make up to 824. The sum is linear up to
+ * 14% of that, then the output stage compresses it more and more. */
+#define VOLTS 824
+static int16_t curve[VOLTS + 1];
+static int16_t mix[16];                 /* the level, by which channels are on */
+
+static void make_curve(void)            /* in 1/2^24ths */
+{
+    uint64_t y = 0;
+    uint32_t d = (uint32_t)((uint64_t)FULL * 2171 * (1u << 24) / (1000u * VOLTS));
+    for (int s = 0; s <= VOLTS; s++) {
+        curve[s] = (int16_t)(y >> 24);
+        y += d;
+        if (s >= VOLTS * 14 / 100)
+            d = (uint32_t)((uint64_t)d * 4280137790u >> 32);    /* x exp(-2.85 / 824) */
+    }
+}
+
+static void set_level(void)
+{
+    level = mix[(out ^ hp) | only];
+}
+
+static void set_mix(void)
+{
+    uint16_t v[4];
+    for (int i = 0; i < 4; i++) {
+        int c = audc[i];
+        v[i] = (uint16_t)((c & 1) * 12 + (c >> 1 & 1) * 26 + (c >> 2 & 1) * 56 + (c >> 3 & 1) * 112);
+    }
+    for (int on = 0; on < 16; on++)
+        mix[on] = curve[(on & 1 ? v[0] : 0) + (on & 2 ? v[1] : 0)
+                        + (on & 4 ? v[2] : 0) + (on & 8 ? v[3] : 0)];
+}
+
+/* Which timers have to be followed step by step? Those of channels that
+ * can be heard, and of those a filter connects. */
+static void set_listen(void)
+{
+    uint8_t heard = 0;
+    for (int i = 0; i < 4; i++)
+        if ((audc[i] & 15) && !(audc[i] & 0x10))
+            heard |= (uint8_t)(1 << i);
+    if (tim.audctl & 4)
+        heard |= 1 | 4;
+    if (tim.audctl & 2)
+        heard |= 2 | 8;
+    ptim_listen(&tim, heard, pos);
+}
+
+/* ---- the channels ------------------------------------------------------------ */
+
+static const uint8_t poly4[15] = { 0,0,0,0,1,1,1,0,1,1,0,0,1,0,1 };
+static const uint8_t poly5[31] = { 0,0,0,0,0,1,1,1,0,0,1,0,0,0,1,0,1,0,1,1,1,1,0,1,1,0,1,0,0,1,1 };
+
+static uint8_t latch_due;               /* a filter takes its channel's bit ... */
+static uint32_t latch_at[2];            /* ... after this cycle */
+
+static void filter_latch(uint32_t now)
+{
+    int first = after(latch_at[0], latch_at[1]);    /* in the order they happen */
+    for (int k = 0; k < 2; k++) {
+        int i = first ^ k;
+        if ((latch_due >> i & 1) && after(now, latch_at[i])) {
+            draw(latch_at[i] + 1);
+            latch_due &= (uint8_t)~(1 << i);
+            hp = (uint8_t)((hp & ~(1 << i)) | (out & 1 << i));
+            set_level();
+        }
+    }
+}
+
+/* Timer i underflowed in cycle t: clock the channel's flip-flop. (The
+ * output follows three cycles later, for all channels and always; so we
+ * simply live three cycles ahead.) */
+static void channel_tick(int i, uint32_t t, uint32_t n)
+{
+    uint8_t c = audc[i], bit = (uint8_t)(1 << i), was = out;
+    if (!(tim.listen & bit)) {          /* silent, and maybe out of turn */
+        if ((c & 0xA0) == 0xA0 && (n & 1))
+            out ^= bit;
+        return;
+    }
+    if (latch_due)
+        filter_latch(t);
+    if (i >= 2 && (tim.audctl & (i == 2 ? 4 : 2))) {
+        latch_due |= (uint8_t)(1 << (i - 2));
+        latch_at[i - 2] = t + 1;
+    }
+    /* each channel gets the noise one cycle later than the one before it */
+    uint32_t phase = (t - poly_zero - (uint32_t)i);
+    int init = !(tim.skctl & 3);
+    if (!(c & 0x80) && !init && poly5[phase % 31])
+        return;
+    if (c & 0x20)
+        out ^= bit;
+    else {
+        int one;
+        if (c & 0x40)
+            one = !init && poly4[phase % 15];
+        else {
+            poly_run(&poly, t, init, tim.audctl & 0x80);
+            one = !(poly.v >> (8 - i) & 1);
+        }
+        out = (uint8_t)(one ? out | bit : out & ~bit);
+    }
+    if (out != was) {
+        draw(t);
+        set_level();
+    }
+}
+
+/* ---- the outside ------------------------------------------------------------- */
+
+#define AGE 0x10000000u
 
 void pokeysnd_reset(void)
 {
     if (!ready) {
-        make_poly(poly4, 4, 15, 3, 0);
-        make_poly(poly5, 5, 31, 3, 0);
-        make_poly(poly9, 9, 511, 4, 0);
-        make_poly(poly17, 17, 131071, 12, 1);
-        step_frac = (uint32_t)(((uint64_t)CLOCK << 8) / POKEYSND_RATE);
+        make_curve();
+        if (!pace)
+            pace = POKEYSND_PACE;
+        room = step = pace;
+        recip = 0xFFFFFFFFu / step + 1;
+        tim.tick = channel_tick;
         ready = 1;
     }
-    memset(audf, 0, sizeof audf);
+    ptim_reset(&tim, pos);
+    ptim_write(&tim, 15, 3, pos);
+    poly.v = POLY_INIT;
+    poly.t = poly_zero = pos;
     memset(audc, 0, sizeof audc);
-    audctl = 0;
-    memset(ch, 0, sizeof ch);
-    hp[0] = hp[1] = 0;
+    out = 0x0F;
+    hp = 3;
+    only = latch_due = 0;
+    tim.mark = 1;
+    speaker = extra = 0;
     beep_left = 0;
-    recalc();
+    quiet = 0;
+    set_mix();
+    set_level();
+    set_listen();
 }
 
-void pokeysnd_write(int reg, uint8_t v)
+void pokeysnd_run(uint32_t when)
 {
     if (!ready)
         pokeysnd_reset();
-    if (reg == 8)
-        audctl = v;
-    else if (reg & 1)
-        audc[reg >> 1] = v;
-    else
-        audf[reg >> 1] = v;
-    recalc();
+    if (!after(when, pos))
+        return;
+    ptim_follow(&tim, when);
+    if (latch_due)
+        filter_latch(when);
+    draw(when);
+    if (pos - poly_zero > AGE) {
+        poly_zero += AGE / (15 * 31) * (15 * 31);
+        ptim_run(&tim, pos);
+    }
+    if (pos - poly.t > AGE)
+        poly_run(&poly, pos, !(tim.skctl & 3), tim.audctl & 0x80);
+}
+
+uint32_t pokeysnd_now(void) { return pos; }
+
+void pokeysnd_write(int reg, uint8_t v, uint32_t when)
+{
+    int i = reg >> 1;
+    /* a volume takes effect at once, but we are three cycles ahead */
+    pokeysnd_run((reg < 8 && (reg & 1)) || reg == SND_SPEAKER ? when - 3 : when);
+    switch (reg) {
+    case 0: case 2: case 4: case 6:
+        ptim_write(&tim, reg, v, pos);
+        break;
+    case 1: case 3: case 5: case 7:
+        if (audc[i] == v)
+            return;
+        if (((audc[i] ^ v) & 0xF0) || !(audc[i] & 15) != !(v & 15))
+            ptim_run(&tim, pos);            /* what it did while nobody listened */
+        audc[i] = v;
+        only = (uint8_t)((only & ~(1 << i)) | (v >> 4 & 1) << i);
+        set_mix();
+        set_listen();
+        break;
+    case 8:
+        poly_run(&poly, pos, !(tim.skctl & 3), tim.audctl & 0x80);
+        ptim_write(&tim, 8, v, pos);
+        for (int k = 0; k < 2; k++)
+            if (!(v & (k ? 2 : 4))) {       /* filter off: its flip-flop is 1 */
+                hp |= (uint8_t)(1 << k);
+                latch_due &= (uint8_t)~(1 << k);
+            }
+        set_listen();
+        break;
+    case SND_STIMER:
+        ptim_write(&tim, 9, 0, pos);
+        out = 0x0F;
+        break;
+    case SND_SKCTL:
+        poly_run(&poly, pos, !(tim.skctl & 3), tim.audctl & 0x80);
+        if (!(tim.skctl & 3) && (v & 3))
+            poly_zero = pos;
+        ptim_write(&tim, 15, v, pos);
+        break;
+    case SND_MARK:
+        tim.mark = v;
+        break;
+    case SND_HOLD:
+        ptim_hold(&tim, v, pos);
+        break;
+    case SND_SPEAKER:
+        speaker = v ? SPEAKER : 0;
+        extra = speaker || beep_left;
+        quiet = 0;
+        break;
+    }
+    set_level();
 }
 
 void pokeysnd_beep(unsigned hz, unsigned ms)
 {
-    beep_step = hz * 65536u / POKEYSND_RATE;    /* 1/65536ths of a wave */
-    beep_left = POKEYSND_RATE * ms / 1000;
+    beep_step = hz * 65536u / (4 * POKEYSND_RATE16);    /* 1/65536ths of a wave */
+    beep_left = 4 * POKEYSND_RATE16 / 1000 * ms;
     beep_phase = 0;
-}
-
-/* a counter underflowed at cycle t: clock the output flip-flop */
-static void underflow(int i, uint32_t t)
-{
-    uint8_t c = audc[i];
-    if (i == 2 && (audctl & 4))         /* channel 3 clocks channel 1's filter */
-        hp[0] = ch[0].out;
-    if (i == 3 && (audctl & 2))         /* ... and 4 clocks 2's, whatever they play */
-        hp[1] = ch[1].out;
-    if (!(c & 0x80) && !poly5[t % 31])  /* gated by the 5-bit poly */
-        return;
-    if (c & 0x20)
-        ch[i].out ^= 1;                 /* pure tone (or 5-bit only) */
-    else if (c & 0x40)
-        ch[i].out = poly4[t % 15];
-    else if (audctl & 0x80)
-        ch[i].out = poly9[t % 511];
-    else {
-        uint32_t k = t % 131071;
-        ch[i].out = (poly17[k >> 3] >> (k & 7)) & 1;
-    }
-}
-
-void pokeysnd_render(uint8_t *out, int n)
-{
-    if (!ready)
-        pokeysnd_reset();
-    for (int s = 0; s < n; s++) {
-        step_acc += step_frac;
-        int32_t cyc = (int32_t)(step_acc >> 8);     /* whole cycles in this sample */
-        step_acc &= 0xFF;
-        int32_t level = 0;                          /* in volume x cycles */
-        for (int i = 0; i < 4; i++) {
-            uint8_t c = audc[i];
-            int vol = c & 15;
-            if (c & 0x10) {                         /* volume only */
-                level += vol * cyc;
-                continue;
-            }
-            if (!ch[i].period)
-                continue;
-            int32_t t = 0, high = 0, p = ch[i].period;
-            int32_t cnt = ch[i].cnt >> 8;
-            while (cnt <= cyc) {                    /* underflows inside this sample */
-                int o = ch[i].out;
-                if (i < 2 && (audctl & (i ? 2 : 4)))
-                    o ^= hp[i];
-                if (o) high += cnt - t;
-                t = cnt;
-                underflow(i, now + (uint32_t)cnt);
-                cnt += p;
-            }
-            int o = ch[i].out;
-            if (i < 2 && (audctl & (i ? 2 : 4)))
-                o ^= hp[i];
-            if (o) high += cyc - t;
-            ch[i].cnt = (cnt - cyc) << 8;
-            if (ch[i].active)
-                level += vol * high;
-        }
-        now += (uint32_t)cyc;
-        /* 4 channels x volume 15 -> about +-90, around the DC-blocked centre */
-        int32_t x = cyc ? level * 3 / cyc : 0;      /* 0..180 */
-        if (beep_left) {
-            beep_left--;
-            beep_phase += beep_step;
-            if (beep_phase & 0x8000)
-                x += 40;
-        }
-        dc_out = x - dc_prev + (dc_out * 254) / 256;
-        dc_prev = x;
-        int32_t v = 128 + dc_out;
-        out[s] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
-    }
+    extra = speaker || beep_left;
+    quiet = 0;
 }

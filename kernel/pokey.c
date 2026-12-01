@@ -5,6 +5,7 @@
 #include "machine.h"
 #include "sio.h"
 #include "pokeypoly.h"
+#include "pokeysnd.h"
 #include "pokeytim.h"
 #include "sound.h"
 #include "io.h"
@@ -115,6 +116,7 @@ static void update_hold(void)
     int hold = (skctl & 0x10) && !in.bits && line_level();
     if (hold != in.held) {
         ptim_hold(&tim, hold, mach_clock);
+        sound_poke(SND_HOLD, (uint8_t)hold);
         in.held = (uint8_t)hold;
     }
     if (!hold)
@@ -132,6 +134,8 @@ static void update_hold(void)
 
 static void set_output(int level)       /* the bit being sent */
 {
+    if (tim.mark != level && (skctl & 8))
+        sound_poke(SND_MARK, (uint8_t)level);   /* two-tone mode hears it */
     tim.mark = (uint8_t)level;
 }
 
@@ -251,7 +255,7 @@ static void schedule(void)
         listen |= (uint8_t)(1 << out_timer());
     if ((in.bits || line.active || !line.level) && in_timer() >= 0)
         listen |= (uint8_t)(1 << in_timer());
-    tim.listen = listen;
+    ptim_listen(&tim, listen, mach_clock);
     for (int i = 0; i < 4; i++) {
         uint32_t when;
         if (ev[i] < 0)
@@ -708,6 +712,9 @@ static void skctl_write(uint8_t v)
     }
     if (v & 0x80)
         out.spoilt = 1;
+    sound_poke(SND_SKCTL, v);
+    if (v & 8)
+        sound_poke(SND_MARK, tim.mark);
     ptim_write(&tim, 15, v, mach_clock);
     scan_enable(v & 2);
     update_hold();
@@ -724,7 +731,7 @@ void pokey_reset(void)
     tim.tick = timer_tick;
     tick_due = 0;
     ptim_reset(&tim, mach_clock);
-    set_output(1);
+    tim.mark = 1;
     memset(&out, 0, sizeof out);
     memset(&in, 0, sizeof in);
     memset(&line, 0, sizeof line);
@@ -746,7 +753,11 @@ void pokey_reset(void)
     skctl = audctl = 0;
     poly.v = POLY_INIT;
     poly.t = mach_clock;
+    sound_poke(SND_SKCTL, 0);           /* the sound starts from the same state */
+    sound_poke(SND_HOLD, 0);
+    sound_poke(SND_MARK, 1);
     skctl_write(3);
+    pokey_write(9, 0);
 }
 
 void pokey_write(int r, uint8_t v)
@@ -766,6 +777,7 @@ void pokey_write(int r, uint8_t v)
         sound_poke(r, v);
         break;
     case 9:                                 /* STIMER */
+        sound_poke(SND_STIMER, 0);
         timer_write(r, v);
         break;
     case 0xA:                               /* SKRES */

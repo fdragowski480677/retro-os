@@ -34,6 +34,7 @@ enum {                      /* what a timer is doing */
 struct pokeytim {
     uint8_t audf[4], audctl, skctl;
     uint8_t listen;         /* bit i: every underflow of timer i matters */
+    uint8_t follow;         /* these and what drives them */
     uint8_t mark;           /* the serial output is at 1 (for two-tone mode) */
     uint8_t step[4];        /* cycles between two pulses of the clock, 0 = none */
     uint32_t base28, base114;   /* cycles of some past pulses of the slow clocks */
@@ -49,6 +50,10 @@ struct pokeytim {
 
 void ptim_reset(struct pokeytim *x, uint32_t now);
 void ptim_run(struct pokeytim *x, uint32_t now);        /* up to and including cycle now */
+/* Whose underflows matter? ptim_follow() is ptim_run() for those timers only;
+ * the others are made up for later (after 2 minutes at the latest). */
+void ptim_listen(struct pokeytim *x, uint8_t mask, uint32_t now);
+void ptim_follow(struct pokeytim *x, uint32_t now);
 /* A register write in cycle now: 0 2 4 6 AUDF, 8 AUDCTL, 9 STIMER, 15 SKCTL. */
 void ptim_write(struct pokeytim *x, int reg, uint8_t v, uint32_t now);
 void ptim_hold(struct pokeytim *x, int on, uint32_t now);   /* timers 3 and 4 */

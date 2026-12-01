@@ -20,6 +20,24 @@ static int joined_high(const struct pokeytim *x, int i)
     return (i & 1) && joined_low(x, i - 1);
 }
 
+static void set_follow(struct pokeytim *x)
+{
+    uint8_t f = x->listen;
+    if ((f & 3) && ((x->audctl & 0x10) || (x->skctl & 8)))
+        f |= 3;                         /* joined, or two-tone mode */
+    if ((f & 12) && (x->audctl & 0x08))
+        f |= 12;
+    x->follow = f;
+}
+
+void ptim_listen(struct pokeytim *x, uint8_t mask, uint32_t now)
+{
+    if (mask & ~x->listen)
+        ptim_run(x, now);
+    x->listen = mask;
+    set_follow(x);
+}
+
 static void set_steps(struct pokeytim *x)
 {
     uint8_t slow = !(x->skctl & 3) ? 0 : (x->audctl & 1) ? 114 : 28;
@@ -114,23 +132,33 @@ static void underflow(struct pokeytim *x, int i, uint32_t now)
     }
 }
 
-void ptim_run(struct pokeytim *x, uint32_t now)
+static void run(struct pokeytim *x, uint32_t now, unsigned mask)
 {
     for (;;) {
         int i = -1;
         uint32_t first = now;
         for (int k = 3; k >= 0; k--)
-            if (x->t[k].state >= T_COUNT && !after(x->t[k].when, first)) {
+            if ((mask >> k & 1) && x->t[k].state >= T_COUNT && !after(x->t[k].when, first)) {
                 first = x->t[k].when;
                 i = k;
             }
         if (i < 0)
-            break;
+            return;
         if (x->t[i].state == T_LOAD)
             count(x, i, x->audf[i] + 1u, first);
         else
             underflow(x, i, now);
     }
+}
+
+void ptim_follow(struct pokeytim *x, uint32_t now)
+{
+    run(x, now, x->follow);
+}
+
+void ptim_run(struct pokeytim *x, uint32_t now)
+{
+    run(x, now, 15);
     /* the clock wraps around after 40 minutes: keep the old times near */
     if (now - x->base28 > AGE) {
         x->base28 += AGE / 28 * 28;
@@ -165,6 +193,7 @@ static void set_clocks(struct pokeytim *x, uint8_t audctl, uint8_t skctl, uint32
     x->audctl = audctl;
     x->skctl = skctl;
     set_steps(x);
+    set_follow(x);
     for (int i = 0; i < 4; i++)
         if (left[i])
             count(x, i, left[i], now + 1);
@@ -226,6 +255,7 @@ void ptim_reset(struct pokeytim *x, uint32_t now)
     x->audctl = x->skctl = 0;
     x->base28 = x->base114 = x->resync = now;
     set_steps(x);
+    set_follow(x);
     for (int i = 0; i < 4; i++) {
         x->audf[i] = 0;
         x->t[i].state = T_WAIT;
