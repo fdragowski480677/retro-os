@@ -4,19 +4,26 @@
 #include "keyboard.h"
 #include "machine.h"
 #include "memmap.h"
+#include "pokeytim.h"
 #include "sound.h"
 #include "lib.h"
 
 uint8_t pokey_irqst = 0xFF, pokey_irqen, pokey_kbcode = 0xFF;
-static uint8_t audf[4], audctl, skctl;
+static struct pokeytim tim;
+static uint8_t skctl;
 static int vkey_frames;                 /* a delivered key counts as held */
+
+/* ---- interrupts ----------------------------------------------------------- */
+
+enum { IRQ_T1 = 0x01, IRQ_T2 = 0x02, IRQ_T4 = 0x04, IRQ_SEROC = 0x08,
+       IRQ_SEROR = 0x10, IRQ_SERIN = 0x20, IRQ_KEY = 0x40, IRQ_BREAK = 0x80 };
 
 static void irq_update(void)
 {
     cpu_irq(IRQ_POKEY, (~pokey_irqst & pokey_irqen) != 0);
 }
 
-static void raise(uint8_t bit)
+static void raise(uint8_t bit)          /* a disabled interrupt is lost */
 {
     if (pokey_irqen & bit) {
         pokey_irqst &= (uint8_t)~bit;
@@ -26,54 +33,84 @@ static void raise(uint8_t bit)
 
 /* ---- timers --------------------------------------------------------------- */
 
-static int timer_period(int t)          /* t = 0, 1, 2 for timers 1, 2, 4 */
+static uint32_t tick_at[4];             /* when the last underflow takes effect */
+static uint8_t tick_due;
+
+static void timer_tick(int i, uint32_t c, uint32_t n)
 {
-    int base = (audctl & 1) ? 114 : 28;
-    switch (t) {
-    case 0:
-        return (audctl & 0x40) ? audf[0] + 4 : (audf[0] + 1) * base;
-    case 1:
-        if (audctl & 0x10) {
-            int n = audf[1] << 8 | audf[0];
-            return (audctl & 0x40) ? n + 7 : (n + 1) * base;
+    (void)n;
+    tick_at[i] = c + 3;
+    tick_due |= (uint8_t)(1 << i);
+}
+
+/* catch up with the clock */
+static void sync(void)
+{
+    static const uint8_t irq[4] = { IRQ_T1, IRQ_T2, 0, IRQ_T4 };
+    ptim_run(&tim, mach_clock);
+    for (int i = 0; tick_due && i < 4; i++)
+        if ((tick_due >> i & 1) && (int32_t)(mach_clock - tick_at[i]) >= 0) {
+            tick_due &= (uint8_t)~(1 << i);
+            raise(irq[i]);
         }
-        return (audf[1] + 1) * base;
-    default:
-        if (audctl & 0x08) {
-            int n = audf[3] << 8 | audf[2];
-            return (audctl & 0x20) ? n + 7 : (n + 1) * base;
-        }
-        return (audf[3] + 1) * base;
+}
+
+/* Have timer_event() called when something is due next. A timer that
+ * cannot change anything sleeps; sync() makes up for it later. */
+static void timer_event(void);
+
+static void schedule(void)
+{
+    static const int ev[4] = { EV_TIMER1, EV_TIMER2, -1, EV_TIMER4 };
+    uint8_t want = pokey_irqen & pokey_irqst;       /* enabled, not pending */
+    uint8_t listen = (uint8_t)((want & 3) | (want & IRQ_T4) << 1);
+    if ((skctl & 8) && (listen & 3))
+        listen |= 3;                    /* two-tone: they restart each other */
+    tim.listen = listen;
+    for (int i = 0; i < 4; i++) {
+        uint32_t when;
+        if (ev[i] < 0)
+            continue;
+        if (!(listen >> i & 1))
+            mach_cancel(ev[i]);
+        else if (tick_due >> i & 1)
+            mach_schedule(ev[i], tick_at[i], timer_event);
+        else if (ptim_next(&tim, i, &when))
+            mach_schedule(ev[i], when, timer_event);
+        else
+            mach_cancel(ev[i]);
     }
 }
 
-static void timer1(void), timer2(void), timer4(void);
-static void (*const timer_fn[3])(void) = { timer1, timer2, timer4 };
-
-static void timer_restart(int t)
+static void timer_event(void)
 {
-    mach_schedule(EV_TIMER1 + t, mach_clock + (uint32_t)timer_period(t), timer_fn[t]);
+    sync();
+    schedule();
 }
 
-static void timer1(void) { raise(1); timer_restart(0); }
-static void timer2(void) { raise(2); timer_restart(1); }
-static void timer4(void) { raise(4); timer_restart(2); }
+static void timer_write(int r, uint8_t v)
+{
+    sync();
+    ptim_write(&tim, r, v, mach_clock);
+    schedule();
+}
 
 /* ---- registers ------------------------------------------------------------ */
 
 void pokey_reset(void)
 {
-    memset(audf, 0, sizeof audf);
-    audctl = 0;
+    tim.tick = timer_tick;
+    tick_due = 0;
+    ptim_reset(&tim, mach_clock);
+    tim.mark = 1;                       /* the serial output rests at 1 */
     pokey_irqen = 0;
-    pokey_irqst = 0xFF;
-    skctl = 3;
-    vkey_frames = 0;
+    pokey_irqst = (uint8_t)~IRQ_SEROC;
     irq_update();
     for (int r = 0; r < 9; r++)
         sound_poke(r, 0);
-    for (int t = 0; t < 3; t++)
-        timer_restart(t);
+    vkey_frames = 0;
+    skctl = 3;
+    timer_write(15, skctl);
 }
 
 uint8_t pokey_random(void) { return atari_random(); }
@@ -81,28 +118,27 @@ uint8_t pokey_random(void) { return atari_random(); }
 void pokey_write(int r, uint8_t v)
 {
     switch (r) {
-    case 0: case 2: case 4: case 6:
-        audf[r >> 1] = v;
+    case 0: case 2: case 4: case 6: case 8:
         sound_poke(r, v);
+        timer_write(r, v);
         break;
     case 1: case 3: case 5: case 7:
         sound_poke(r, v);
         break;
-    case 8:
-        audctl = v;
-        sound_poke(8, v);
-        break;
     case 9:                                 /* STIMER */
-        for (int t = 0; t < 3; t++)
-            timer_restart(t);
+        timer_write(r, v);
         break;
     case 0xE:                               /* IRQEN: disabled sources read 1 */
+        sync();
         pokey_irqen = v;
-        pokey_irqst |= (uint8_t)~v;
+        pokey_irqst |= (uint8_t)~(v | IRQ_SEROC);
         irq_update();
+        schedule();
         break;
     case 0xF:
+        sync();
         skctl = v;
+        timer_write(r, v);
         break;
     }
 }
@@ -132,15 +168,16 @@ void pokey_key(int code)
 {
     pokey_kbcode = (uint8_t)code;
     vkey_frames = 3;
-    raise(0x40);
+    raise(IRQ_KEY);
 }
 
-void pokey_break(void) { raise(0x80); }
+void pokey_break(void) { raise(IRQ_BREAK); }
 
 void pokey_frame(void)
 {
     if (vkey_frames)
         vkey_frames--;
+    timer_event();
 }
 
 void pokey_serial_in(uint8_t byte, unsigned cycles_per_bit)

@@ -1,0 +1,229 @@
+/* pokeytim.c - POKEY's countdown timers (see pokeytim.h). */
+#include "pokeytim.h"
+
+/* Leaving the initialization mode (a write to SKCTL in cycle t) starts the
+ * slow clocks in the middle of their cycles: the first pulses come here. */
+#define FIRST28   20
+#define FIRST114  79
+
+#define AGE 0x10000000u
+
+static int after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+
+static int joined_low(const struct pokeytim *x, int i)
+{
+    return (i == 0 && (x->audctl & 0x10)) || (i == 2 && (x->audctl & 0x08));
+}
+
+static int joined_high(const struct pokeytim *x, int i)
+{
+    return (i & 1) && joined_low(x, i - 1);
+}
+
+static void set_steps(struct pokeytim *x)
+{
+    uint8_t slow = !(x->skctl & 3) ? 0 : (x->audctl & 1) ? 114 : 28;
+    x->step[0] = (x->audctl & 0x40) ? 1 : slow;
+    x->step[1] = (x->audctl & 0x10) ? 0 : slow;
+    x->step[2] = (x->audctl & 0x20) ? 1 : slow;
+    x->step[3] = (x->audctl & 0x08) ? 0 : slow;
+}
+
+/* the first pulse in or after cycle t of a clock with this step */
+static uint32_t pulse(const struct pokeytim *x, unsigned step, uint32_t t)
+{
+    if (step == 1)
+        return t;
+    uint32_t d = step == 28 ? (t - x->base28) % 28 : (t - x->base114) % 114;
+    return d ? t + step - d : t;
+}
+
+uint32_t ptim_pulse15(const struct pokeytim *x, uint32_t t)
+{
+    return pulse(x, 114, t);
+}
+
+/* `left` pulses in or after cycle t bring timer i below zero */
+static void count(struct pokeytim *x, int i, unsigned left, uint32_t t)
+{
+    unsigned step = x->step[i];
+    x->t[i].left = (uint16_t)left;
+    x->t[i].state = step ? T_COUNT : T_WAIT;
+    if (step)
+        x->t[i].when = pulse(x, step, t) + (left - 1) * step + 2;
+}
+
+static void load(struct pokeytim *x, int i, uint32_t when, uint32_t now)
+{
+    if (i < 2 && (x->skctl & 8) && after(x->resync, when))
+        when = x->resync;
+    if (after(when, now)) {             /* AUDF can still change until then */
+        x->t[i].state = T_LOAD;
+        x->t[i].when = when;
+    } else
+        count(x, i, x->audf[i] + 1u, when);
+}
+
+static void underflow(struct pokeytim *x, int i, uint32_t now)
+{
+    struct ptimer *t = &x->t[i];
+    uint32_t c = t->when, n = 1;
+    if (joined_low(x, i)) {             /* the low half goes on counting from $FF */
+        if (x->step[i])
+            t->when = c + 256u * x->step[i];
+        else {
+            t->state = T_WAIT;
+            t->left = 256;
+        }
+        if (t[1].state == T_WAIT && --t[1].left == 0) {
+            t[1].state = T_COUNT;
+            t[1].when = c + 3;
+        }
+    } else {
+        int pair = joined_high(x, i);
+        int mask = pair ? 3 << (i - 1) : 1 << i;
+        if (!(x->listen & mask) && !(i < 2 && (x->skctl & 8))) {
+            /* nobody wants to know: skip whole periods */
+            unsigned step = x->step[pair ? i - 1 : i], f = x->audf[i];
+            if (pair)
+                f = f << 8 | x->audf[i - 1];
+            uint32_t p = step != 1 ? (f + 1) * step : f + (pair ? 7 : 4);
+            if (p && now - c >= p) {
+                uint32_t k = (now - c) / p;
+                c += k * p;
+                n += k;
+            }
+        }
+        load(x, i, c + 2, now);
+        if (pair)
+            load(x, i - 1, c + 2, now);
+    }
+    x->tick(i, c, n);
+
+    /* two-tone mode: timer 2, and for a 1 bit timer 1 too, restarts both */
+    if (i < 2 && (x->skctl & 8) && (i == 1 || (x->mark && !(x->skctl & 0x80)))) {
+        x->resync = c + 4;
+        for (int j = 0; j < 2; j++)     /* too late for an underflow 1 cycle later */
+            if (j == i || x->t[j].state != T_COUNT || after(x->t[j].when, c + 1))
+                load(x, j, c + 4, now);
+    }
+}
+
+void ptim_run(struct pokeytim *x, uint32_t now)
+{
+    for (;;) {
+        int i = -1;
+        uint32_t first = now;
+        for (int k = 3; k >= 0; k--)
+            if (x->t[k].state >= T_COUNT && !after(x->t[k].when, first)) {
+                first = x->t[k].when;
+                i = k;
+            }
+        if (i < 0)
+            break;
+        if (x->t[i].state == T_LOAD)
+            count(x, i, x->audf[i] + 1u, first);
+        else
+            underflow(x, i, now);
+    }
+    /* the clock wraps around after 40 minutes: keep the old times near */
+    if (now - x->base28 > AGE) {
+        x->base28 += AGE / 28 * 28;
+        x->base114 += AGE / 114 * 114;
+        if (after(now, x->resync))
+            x->resync = now;
+    }
+}
+
+/* The clocks change after cycle `now`: each timer keeps its count. */
+static void set_clocks(struct pokeytim *x, uint8_t audctl, uint8_t skctl, uint32_t now)
+{
+    unsigned left[4];
+    for (int i = 0; i < 4; i++) {
+        const struct ptimer *t = &x->t[i];
+        uint32_t p = t->when - 2;       /* the pulse that decides */
+        left[i] = 0;
+        if (t->state == T_WAIT)
+            left[i] = t->left;
+        else if (t->state == T_COUNT && after(p, now)) {
+            unsigned s = x->step[i];
+            if (s)
+                left[i] = (p - pulse(x, s, now + 1)) / s + 1;
+            else if ((audctl ^ x->audctl) & (i == 1 ? 0x10 : 0x08))
+                left[i] = 1;            /* parted before the low half's pulse came */
+        }                               /* else it has been: nothing stops it */
+    }
+    if (!(x->skctl & 3) && (skctl & 3)) {
+        x->base28 = now + FIRST28 - 28;
+        x->base114 = now + FIRST114 - 114;
+    }
+    x->audctl = audctl;
+    x->skctl = skctl;
+    set_steps(x);
+    for (int i = 0; i < 4; i++)
+        if (left[i])
+            count(x, i, left[i], now + 1);
+}
+
+void ptim_write(struct pokeytim *x, int reg, uint8_t v, uint32_t now)
+{
+    ptim_run(x, now);
+    switch (reg) {
+    case 0: case 2: case 4: case 6:
+        x->audf[reg >> 1] = v;
+        break;
+    case 8:
+        if (v != x->audctl)
+            set_clocks(x, v, x->skctl, now);
+        break;
+    case 9:
+        for (int i = 0; i < 4; i++)
+            if (x->t[i].state != T_HELD)
+                load(x, i, now + 3, now);
+        break;
+    case 15:
+        if ((v ^ x->skctl) & 8)
+            x->resync = now;
+        if (v != x->skctl)
+            set_clocks(x, x->audctl, v, now);
+        break;
+    }
+}
+
+void ptim_hold(struct pokeytim *x, int on, uint32_t now)
+{
+    ptim_run(x, now);
+    for (int i = 2; i < 4; i++)
+        if (on)
+            x->t[i].state = T_HELD;
+        else if (x->t[i].state == T_HELD) {
+            x->t[i].state = T_LOAD;
+            x->t[i].when = now + 3;
+        }
+}
+
+int ptim_next(const struct pokeytim *x, int i, uint32_t *when)
+{
+    const struct ptimer *t = &x->t[i];
+    unsigned more = 0;
+    if (t->state == T_WAIT && joined_high(x, i)) {
+        more = (t->left - 1) * 256u * x->step[i - 1] + 3;
+        t--;                            /* the low half decides */
+    }
+    if (t->state < T_COUNT)
+        return 0;
+    *when = t->state == T_LOAD ? t->when : t->when + more + 3;
+    return 1;
+}
+
+void ptim_reset(struct pokeytim *x, uint32_t now)
+{
+    x->audctl = x->skctl = 0;
+    x->base28 = x->base114 = x->resync = now;
+    set_steps(x);
+    for (int i = 0; i < 4; i++) {
+        x->audf[i] = 0;
+        x->t[i].state = T_WAIT;
+        x->t[i].left = 1;
+    }
+}

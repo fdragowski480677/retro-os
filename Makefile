@@ -140,7 +140,13 @@ $(BUILD)/sndtest: host/sndtest.c kernel/pokeysnd.c kernel/pokeysnd.h
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -Ikernel -o $@ host/sndtest.c kernel/pokeysnd.c
 
-test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest
+$(BUILD)/pokeytest: host/pokeytest.c kernel/pokey.c kernel/pokeytim.c $(wildcard kernel/*.h)
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -Ikernel -o $@ host/pokeytest.c kernel/pokey.c kernel/pokeytim.c
+
+test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest
+	$(BUILD)/pokeytest
 	$(BUILD)/sndtest
 	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim
