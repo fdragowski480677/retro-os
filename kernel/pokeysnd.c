@@ -22,7 +22,7 @@ static int ready;
 
 static uint32_t step_frac, step_acc;    /* cycles per sample, 24.8 fixed point */
 static int32_t dc_prev, dc_out;         /* DC blocker */
-static unsigned beep_period, beep_left, beep_phase;
+static unsigned beep_step, beep_left, beep_phase;
 
 static void make_poly(uint8_t *bits, int n, int len, int tap, int packed)
 {
@@ -97,8 +97,8 @@ void pokeysnd_write(int reg, uint8_t v)
 
 void pokeysnd_beep(unsigned hz, unsigned ms)
 {
-    beep_period = hz ? POKEYSND_RATE / (2 * hz) : 0;
-    beep_left = POKEYSND_RATE / 1000 * ms;
+    beep_step = hz * 65536u / POKEYSND_RATE;    /* 1/65536ths of a wave */
+    beep_left = POKEYSND_RATE * ms / 1000;
     beep_phase = 0;
 }
 
@@ -106,6 +106,10 @@ void pokeysnd_beep(unsigned hz, unsigned ms)
 static void underflow(int i, uint32_t t)
 {
     uint8_t c = audc[i];
+    if (i == 2 && (audctl & 4))         /* channel 3 clocks channel 1's filter */
+        hp[0] = ch[0].out;
+    if (i == 3 && (audctl & 2))         /* ... and 4 clocks 2's, whatever they play */
+        hp[1] = ch[1].out;
     if (!(c & 0x80) && !poly5[t % 31])  /* gated by the 5-bit poly */
         return;
     if (c & 0x20)
@@ -118,10 +122,6 @@ static void underflow(int i, uint32_t t)
         uint32_t k = t % 131071;
         ch[i].out = (poly17[k >> 3] >> (k & 7)) & 1;
     }
-    if (i == 2 && (audctl & 4))         /* channel 3 clocks channel 1's filter */
-        hp[0] = ch[0].out;
-    if (i == 3 && (audctl & 2))
-        hp[1] = ch[1].out;
 }
 
 void pokeysnd_render(uint8_t *out, int n)
@@ -166,7 +166,8 @@ void pokeysnd_render(uint8_t *out, int n)
         int32_t x = cyc ? level * 3 / cyc : 0;      /* 0..180 */
         if (beep_left) {
             beep_left--;
-            if (beep_period && (beep_phase++ / beep_period) & 1)
+            beep_phase += beep_step;
+            if (beep_phase & 0x8000)
                 x += 40;
         }
         dc_out = x - dc_prev + (dc_out * 254) / 256;

@@ -466,9 +466,12 @@ static void run_frame(int with_cpu)
                 }
             }
             pokey_timers(LINE_CYCLES);
+            sound_line();
             if (frame_abort)                /* C code ran whole frames meanwhile */
                 return;
         }
+        if (!with_cpu)
+            sound_line();
         if (line >= FIRST_LINE && line < FIRST_LINE + SCR_H) {
             antic_line_draw(line, linebuf);
             video_machine_line(line - FIRST_LINE, linebuf);

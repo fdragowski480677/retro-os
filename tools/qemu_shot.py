@@ -8,7 +8,8 @@ boot loader) the way host/sim.c tests the rest.
 
 Steps:  wait SECONDS | type TEXT | key NAME[-NAME] (QEMU names: ret, f5,
         shift-f5, left, ctrl_r ...) | hold NAME SECONDS | shot NAME
-Screenshots go to OUT-NAME.png.
+Screenshots go to OUT-NAME.png. With $QEMU_WAV set, a Sound Blaster is
+added and what it plays is recorded to that file.
 """
 import os, socket, struct, subprocess, sys, tempfile, time, zlib
 
@@ -37,9 +38,12 @@ def main():
     img, out, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
     tmp = tempfile.mkdtemp(prefix='retro-qemu-')
     mon = os.path.join(tmp, 'mon')
+    sound = []
+    if os.environ.get('QEMU_WAV'):
+        sound = ['-audiodev', f"wav,id=s,path={os.environ['QEMU_WAV']}", '-device', 'sb16,audiodev=s']
     qemu = subprocess.Popen(['qemu-system-i386', '-drive', f'format=raw,file={img}',
                              '-display', 'none', '-monitor', f'unix:{mon},server,nowait',
-                             '-no-reboot', '-m', '64'],
+                             '-no-reboot', '-m', '64'] + sound,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for _ in range(100):
         if os.path.exists(mon):

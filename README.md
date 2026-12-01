@@ -25,12 +25,12 @@ python3). No cross compiler and no nasm are needed.
 ```sh
 make            # -> build/os.img, a bootable 1 MiB disk image
 make run        # boot it in QEMU
-make run-sound  # ... with sound (key click, SOUND, POKEY registers)
-make test       # 55 floating-point checks + 51 BASIC session tests
+make run-sound  # ... with a Sound Blaster (make run-sound AUDIO=alsa etc.)
+make test       # 55 floating-point, 51 BASIC, 25 machine, 23+7 sound checks
 make shots      # screenshots of demo sessions, no QEMU needed
 ```
 
-QEMU is not installed on this machine yet:
+`make run` needs QEMU:
 
 ```sh
 sudo apt update && sudo apt install qemu-system-x86
@@ -95,11 +95,47 @@ the ROM font from 57344, change it, `POKE 756`.
   with the beep-and-press-a-key prompts, until you power off the PC.
 - `P:` has no printer attached, so `LPRINT` gives `ERROR-   138` after the
   timeout.
-- `D:` gives `ERROR-   130`, as on a 65XE with no DOS booted. `DOS` and `BYE`
-  open the Self Test.
+- `D:` is the boot disk, read-only (see *Running Atari programs*). Opening a
+  file for writing gives `ERROR-   144`, a missing one `ERROR-   170`.
+  With no files on the disk `D:` gives `ERROR-   130`.
+- `DOS` opens the disk menu, or the Self Test if the disk is empty. `BYE`
+  opens the Self Test.
 
 **Self Test.** SELECT chooses a test, START runs it, RESET returns to BASIC
 with your program still there.
+
+### Running Atari programs
+
+Put programs in `games/` and run `make`: they become drive `D1:` of the
+boot disk. Type `DOS` and press a letter to run one. `METEORS`, a small
+original game, is included (source in `samples/`).
+
+| file | what |
+|---|---|
+| `.XEX .COM .EXE .OBJ` | binary files |
+| `.ATR` | boot disks |
+| `.CAR .ROM` | cartridges: standard 8K/16K and several bank-switched kinds |
+| `.BAS .LST` | BASIC programs (SAVEd / LISTed) |
+
+They run on an emulated 6502 with ANTIC, GTIA, POKEY and PIA: display lists
+and their interrupts, player/missile graphics and collisions, fine
+scrolling, POKEY timers. The OS entry points (CIO, SIO, the vertical blank,
+interrupt vectors) are a new implementation. F5 is RESET, Shift+F5 returns
+to BASIC with your program still there.
+
+`tools/asm6502.py` assembles your own programs. Files in `games/` are not
+part of the repository.
+
+### Sound
+
+With a Sound Blaster (2.0 or newer, ISA) POKEY is synthesized in full: four
+voices at once, the polynomial-counter distortions, 16-bit joined channels,
+the 15 kHz and 1.79 MHz clocks, high-pass filters and volume-only samples.
+This works for `SOUND`, `POKE` and 6502 programs. While a program runs,
+samples are made scan line by scan line, so changes within a frame are heard.
+
+Without one (most modern PCs) the PC speaker plays one voice: the loudest
+channel, with noise imitated by wobbling the pitch.
 
 ### Keys
 
@@ -152,13 +188,14 @@ magazine listings did it.
 
 ### What is different from a real 65XE
 
-- There is no 6502, so `USR()` cannot run machine code (it returns 0;
-  only the cold/warm start addresses work).
-- No player/missile graphics, display list interrupts or fine scrolling. The
-  display list is written to memory but changing it has no effect.
-- Sound comes from the PC speaker: one voice at a time (the loudest POKEY
-  channel), and noise is imitated by wobbling the pitch.
-- There is no disk drive or DOS, and the cassette is RAM.
+- The 6502 machine runs programs from the disk, not BASIC's machine code:
+  `USR()` returns 0 (only the cold/warm start addresses work).
+- In BASIC there are no player/missile graphics, display list interrupts or
+  fine scrolling, and changing the display list has no effect.
+- Sound changes are placed to the scan line, not to the exact cycle, and
+  GTIA's console speaker and two-tone mode are silent. Full sound needs an
+  ISA Sound Blaster.
+- The disk is read-only, there is no DOS on it, and the cassette is RAM.
 - Speed differs from a 1.77 MHz 6502.
 
 ---
@@ -191,13 +228,19 @@ recolours the screen instantly, as on the Atari.
 | `kernel/screen.c` | S:, PLOT/DRAWTO/fill/LOCATE |
 | `kernel/keyboard.c` | PC keys -> Atari key codes, K: |
 | `kernel/cio.c` | IOCBs and devices E: S: K: P: C: |
-| `kernel/sound.c` | POKEY registers on the PC speaker |
+| `kernel/sound.c` | POKEY registers: sends them to the synthesizer or the PC speaker |
+| `kernel/pokeysnd.c` | POKEY sound synthesis |
+| `kernel/sb.c` | Sound Blaster output |
+| `kernel/cpu6502.c` `machine.c` `antic.c` | the 6502 machine: CPU, bus, POKEY/PIA, ANTIC/GTIA |
+| `kernel/xos.c` | the OS ROM the 6502 programs see |
+| `kernel/pack.c` `diskmenu.c` | drive D1: and the DOS menu |
 | `kernel/fp.c` | the BCD floating point package |
 | `kernel/bparse.c` `blist.c` `bexpr.c` `bexec.c` `bmem.c` | Atari BASIC |
 | `kernel/selftest.c` | the Self Test |
 | `kernel/idt.c` `isr.S` `timer.c` `kjmp.S` | interrupts, timer, RESET handling |
 | `font/atascii.txt` | the character set as editable ASCII art |
-| `host/sim.c`, `host/test.sh` | run and test everything on Linux, without QEMU |
+| `tools/asm6502.py`, `mkpack.py`, `qemu_shot.py` | assembler, disk builder, QEMU test driver |
+| `host/sim.c`, `host/*.sh` | run and test everything on Linux, without QEMU |
 
 ### Testing without QEMU
 
@@ -208,7 +251,16 @@ build/sim @host/demo.txt shot.png
 
 The simulator types a script of keys (`{RET}`, `{BREAK}`, `{RESET}`,
 `{START}`, `{WAIT 50}`, ...) into the real OS and BASIC code. `host/test.sh`
-checks the text on the screen afterwards.
+checks the text on the screen afterwards; `host/mtest.sh` does the same for
+6502 programs. With `RETRO_WAV=out.wav` set, the simulator records the
+sound, and `host/stest.sh` measures its pitch. `host/sndtest.c` checks the
+synthesizer alone.
+
+`tools/qemu_shot.py` boots the real kernel in QEMU, types keys and takes
+screenshots; `QEMU_WAV=out.wav` records its Sound Blaster.
+
+`make cputest` runs Klaus Dormann's 6502 functional test, which you need to
+download first (see the Makefile).
 
 ### Debugging
 
