@@ -386,6 +386,12 @@ static void os_init(int cold)
     vmem[IOCB + 10] = 0x0C;
     pokew_raw(IOCB + 6, bus_w(0xE406));     /* put vector, for fast output */
 
+    bus_write(0xD303, 0x3C);                /* PIA: port B all outputs, OS ROM on, */
+    bus_write(0xD301, 0xFF);                /* BASIC and self-test off */
+    bus_write(0xD303, 0x38);
+    bus_write(0xD301, 0xFF);
+    bus_write(0xD303, 0x3C);
+    bus_write(0xD302, 0x3C);                /* port A all inputs, motor off */
     bus_write(0xD20E, 0xC0);                /* IRQEN: BREAK and keyboard */
     bus_write(0xD20F, 0x03);                /* SKCTL */
     shadows_to_hardware();
