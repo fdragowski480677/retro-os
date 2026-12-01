@@ -14,17 +14,19 @@ static uint32_t noise = 1;
 
 /* ---- sampled output ---------------------------------------------------- */
 
-#define PACE       (312u * 114u * 50u * 1024u / POKEYSND_RATE16)    /* 50 frames a second */
+#define PACE       ((int32_t)(312u * 114u * 50u * 1024u / POKEYSND_RATE16)) /* 50 frames/s */
 #define QUEUE      900          /* samples we would like to have waiting: 20 ms */
 #define QUEUE_MAX  2200         /* 50 ms: more would be an audible delay */
 #define QUEUE_FILL 480          /* after a dry spell start with 11 ms */
 #define LONG_TIME  88672u       /* cycles, 50 ms: the machine has not been running */
+#define TREND      (0x80000 * 400)      /* 1% of the pace */
 #define IDLE       4410         /* samples, 100 ms: ... nor for the card */
 
 static int pcm;
 static uint32_t slip;           /* the sound's time minus the machine's */
 static int idle = IDLE;         /* samples played since the machine last ran */
 static int32_t average = QUEUE * 256;   /* length of the queue */
+static int32_t trend;           /* what the difference in speed seems to be */
 
 void sound_use_pcm(void) { pcm = 1; }
 
@@ -62,17 +64,25 @@ void sound_line(void)
     irq_restore(flags);
 }
 
+/* Keep the queue at its length: in the short run by the difference, in the
+ * long run by the sum of all differences, which finds the right pace. */
 static void set_pace(int n)             /* n samples have gone by */
 {
     int32_t off = 0;
     if (idle < IDLE) {
         idle += n;
-        average += (pokeysnd_ready() * 256 - average) * (n < 1024 ? n : 1024) / 8192;
+        n = n < 1024 ? n : 1024;
+        average += (pokeysnd_ready() * 256 - average) * n / 8192;
         off = average / 256 - QUEUE;
-        off = off > 500 ? 500 : off < -500 ? -500 : off;        /* 1% at most */
+        if (off > -500 && off < 500)
+            trend += off * n;
+        off = off > 500 ? 500 : off < -500 ? -500 : off;
+        trend = trend > TREND ? TREND : trend < -TREND ? -TREND : trend;
     } else
         average = QUEUE * 256;          /* nobody to keep pace with */
-    pokeysnd_pace((uint32_t)((int32_t)PACE + (int32_t)PACE * off / 50000));
+    int32_t change = PACE * off / 50000 + trend / 0x80000;
+    change = change > PACE / 100 ? PACE / 100 : change < -PACE / 100 ? -PACE / 100 : change;
+    pokeysnd_pace((uint32_t)(PACE + change));
 }
 
 void sound_pull16(int16_t *o, int n)

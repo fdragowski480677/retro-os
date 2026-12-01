@@ -589,7 +589,7 @@ static void test_against_model(int round)
  * frame every 20 ms (/ speed), within `busy` ms, as fast as it can. */
 static int16_t heard[RATE * 12];
 static int heard_n, longest;
-static double line_due, take_due;
+static double line_due, take_due, waiting;
 
 static void play(double ms_total, double speed, double busy)
 {
@@ -602,6 +602,7 @@ static void play(double ms_total, double speed, double busy)
                 sound_line();
             }
         longest = pokeysnd_ready() > longest ? pokeysnd_ready() : longest;
+        waiting += pokeysnd_ready() / ms_total;
         take_due += RATE / 1000.0;
         int n = (int)take_due;
         take_due -= n;
@@ -655,6 +656,14 @@ static void test_queue(void)
         play(6000, c[k].speed, c[k].busy);
         regular(c[k].what, 0, want, 0.01);
         expect(longest < RATE * 6 / 100, "%s: %d samples waiting", c[k].what, longest);
+    }
+    /* in the long run the queue has the same length at any speed */
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 4; i++) {
+            heard_n = waiting = 0;
+            play(8000, k ? 1.006 : 0.995, 10);
+        }
+        expect(fabs(waiting - 900) < 60, "%s: %.0f samples waiting", k ? "0.6% too fast" : "0.5% too slow", waiting);
     }
     /* much too slow, much too fast: the tone does not suffer */
     heard_n = longest = 0;
