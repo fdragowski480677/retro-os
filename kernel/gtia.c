@@ -389,7 +389,8 @@ static void change(int reg, uint8_t v, int after)
 
 void gtia_playfield(int what, int v) { change(what, (uint8_t)v, 4); }
 
-/* VDELAY: on even lines the DMA data for these objects is not taken over */
+/* VDELAY: on even lines the DMA data for these objects is not taken over.
+ * A player's byte is reported one cycle after it was on the bus. */
 void gtia_dma(int what, uint8_t v)
 {
     int odd = machine_line() & 1;
@@ -402,7 +403,7 @@ void gtia_dma(int what, uint8_t v)
                 v = (uint8_t)((v & ~(3 << (2 * i))) | (grafm & (3 << (2 * i))));
         grafm = v;
     }
-    change(13 + what, v, 3);
+    change(13 + what, v, what < 4 ? 1 : 3);
 }
 
 void gtia_line_end(void)

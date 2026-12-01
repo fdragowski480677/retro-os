@@ -331,11 +331,13 @@ static void wait_frame(void)
 #ifdef HOST_SIM
     sim_machine_frame();
 #else
-    static uint32_t next;
+    static uint32_t next, part;             /* milliseconds, and hundredths of one */
     uint32_t now = timer_ticks();
     if ((int32_t)(now - next) > 100 || (int32_t)(next - now) > 100)
         next = now;                         /* far off: don't try to catch up */
-    next += 20;
+    part += ntsc ? 1669 : 2000;
+    next += part / 100;
+    part %= 100;
     while ((int32_t)(timer_ticks() - next) < 0)
         cpu_sti_hlt();
 #endif
