@@ -12,8 +12,9 @@
 #define RING 4096u              /* bytes, a power of two */
 #define LEAD 1024u              /* samples written ahead: 46 ms */
 
-/* aligned to its size, so it cannot cross a 64 KiB DMA page */
-static uint8_t ring[RING] __attribute__((aligned(4096)));
+/* aligned to its size, so it cannot cross a 64 KiB DMA page; in low memory,
+ * because ISA DMA only reaches the first 16 MiB */
+static uint8_t ring[RING] __attribute__((aligned(4096), section(".bss.low")));
 static uint16_t base;
 static int dma = 1, present;
 static uint32_t wr;

@@ -11,10 +11,14 @@
 _start:
     mov esp, 0x90000            /* stack grows down from 576 KiB */
     cld
-    mov edi, offset __bss_start /* C expects uninitialised globals to be 0 */
+    xor eax, eax
+    mov edi, offset __lowbss_start /* C expects uninitialised globals to be 0 */
+    mov ecx, offset __lowbss_end
+    sub ecx, edi
+    rep stosb
+    mov edi, offset __bss_start
     mov ecx, offset __bss_end
     sub ecx, edi
-    xor eax, eax
     rep stosb
     call kmain
 1:  cli
