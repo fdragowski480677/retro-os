@@ -141,8 +141,10 @@ void bus_write(uint16_t a, uint8_t v)
     vmem[a] = v;
 }
 
-uint8_t cpu_read(uint16_t a)          { return bus_read(a); }
-void cpu_write(uint16_t a, uint8_t v) { bus_write(a, v); }
+static int cpu_cycles;
+
+uint8_t cpu_read(uint16_t a)          { cpu_cycles++; return bus_read(a); }
+void cpu_write(uint16_t a, uint8_t v) { cpu_cycles++; bus_write(a, v); }
 
 /* $02 nn is an OS trap only when executed from the OS ROM */
 void cpu_trap(uint8_t n)
@@ -232,16 +234,18 @@ static void run_frame(int with_cpu)
         if (line == VBL_LINE) {
             antic.nmist = (uint8_t)((antic.nmist & ~0x80) | 0x40);
             if (with_cpu && (antic.nmien & 0x40))
-                cpu.nmi_pending = 1;
+                cpu_nmi();
         }
         int stolen = antic_line_start(line, &dli);
         if (with_cpu) {
             if (dli)
-                cpu.nmi_pending = 1;
+                cpu_nmi();
             budget += LINE_CYCLES - stolen;
             wsync = 0;
             while (budget > 0 && running) {
-                budget -= cpu_step();
+                cpu_cycles = 0;
+                cpu_step();
+                budget -= cpu_cycles;
                 if (wsync) {
                     budget = 0;
                     break;

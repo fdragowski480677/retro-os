@@ -117,6 +117,11 @@ $(BUILD)/cputest: host/cputest.c kernel/cpu6502.c kernel/cpu6502.h
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O2 -g -Wall -Wextra -Ikernel -o $@ host/cputest.c kernel/cpu6502.c
 
+$(BUILD)/cyctest: host/cyctest.c kernel/cpu6502.c kernel/cpu6502.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -Ikernel -o $@ host/cyctest.c kernel/cpu6502.c
+
 # Klaus Dormann's 6502 functional test (GPL, not part of RETRO OS): put
 # 6502_functional_test.bin from github.com/Klaus2m5/6502_65C02_functional_tests
 # (bin_files/) into build/ext/ first.
@@ -140,7 +145,8 @@ $(BUILD)/sndtest: host/sndtest.c kernel/pokeysnd.c kernel/pokeysnd.h
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -Ikernel -o $@ host/sndtest.c kernel/pokeysnd.c
 
-test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest
+test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/cyctest
+	$(BUILD)/cyctest
 	$(BUILD)/sndtest
 	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim
