@@ -53,11 +53,17 @@ void video_set_reg(uint8_t index, uint8_t atari_color)
     irq_restore(flags);
 }
 
+typedef uint32_t __attribute__((may_alias, aligned(1))) four_pixels;
+
 static void fill_screen_rect(int x, int y, int w, int h, uint8_t c)
 {
+    uint32_t four = c * 0x01010101u;
     for (int r = 0; r < h; r++) {
         uint8_t *p = fb + (y + r) * pitch + x;
-        for (int i = 0; i < w; i++)
+        int i = 0;
+        for (; i + 4 <= w; i += 4)
+            *(four_pixels *)(p + i) = four;
+        for (; i < w; i++)
             p[i] = c;
     }
 }
@@ -105,7 +111,6 @@ static int m_scale, m_ox, m_oy, m_w, m_h, m_cx, m_cy, m_border = -1;
 
 /* What the screen shows, in Atari pixels: only what changed is drawn again,
  * because the screen is much slower than memory. */
-typedef uint32_t __attribute__((may_alias)) four_pixels;
 static uint8_t shown[MACH_PIC_H][MACH_PIC_W] __attribute__((aligned(4)));
 static uint8_t shown_valid[MACH_PIC_H];
 

@@ -67,12 +67,17 @@ static void make_colors(void)
 
 /* The priority logic: which colour registers are enabled for a combination
  * of playfields and players, one bit per register in the order of col[].
- * The colours of all enabled registers are ORed. */
-static uint16_t enabled[16][16];
-static int enabled_prior = -1;
+ * The colours of all enabled registers are ORed. There is one table for
+ * every value of the PRIOR bits it depends on. */
+static uint16_t tables[32][16][16];
+static const uint16_t (*enabled)[16];
 
-static void build_enabled(void)
+static void choose_table(void)
 {
+    uint16_t (*t)[16] = tables[(prior & 15) | (prior & 0x20) >> 1];
+    enabled = t;
+    if (t[0][0])                        /* (the background) it is already made */
+        return;
     int pri0 = prior & 1, pri1 = (prior >> 1) & 1, pri2 = (prior >> 2) & 1, pri3 = (prior >> 3) & 1;
     int multi = (prior >> 5) & 1;
     int pri01 = pri0 | pri1, pri12 = pri1 | pri2, pri23 = pri2 | pri3, pri03 = pri0 | pri3;
@@ -90,10 +95,9 @@ static void build_enabled(void)
             int sf1 = f1 && !(p23 && pri0) && !(p01 && pri01) && !sf3;
             int sf2 = f2 && !(p23 && pri03) && !(p01 && !pri2) && !sf3;
             int sb = !p01 && !p23 && !f01 && !f23;
-            enabled[pf][p] = (uint16_t)(sp0 | sp1 << 1 | sp2 << 2 | sp3 << 3 | sf0 << 4 |
-                                        sf1 << 5 | sf2 << 6 | sf3 << 7 | sb << 8);
+            t[pf][p] = (uint16_t)(sp0 | sp1 << 1 | sp2 << 2 | sp3 << 3 | sf0 << 4 |
+                                  sf1 << 5 | sf2 << 6 | sf3 << 7 | sb << 8);
         }
-    enabled_prior = prior & 0x2F;
 }
 
 static uint8_t mix(int pf, int p)
@@ -146,9 +150,14 @@ static int run_objects(int a, int b)
 }
 
 /* pf: the playfields (bits 0-3) under these objects */
+static int last_hit = -1;               /* nothing new if it is the same again */
+
 static void collide(uint8_t m, int pf)
 {
-    int players = m & 15, missiles = m >> 4;
+    int players = m & 15, missiles = m >> 4, hit = m << 4 | pf;
+    if (hit == last_hit)
+        return;
+    last_hit = hit;
     for (int i = 0; i < 4; i++) {
         if (missiles & (1 << i)) {
             coll[i] |= (uint8_t)pf;
@@ -221,57 +230,75 @@ static void draw_normal(int a, int b, int border, int objects)
     }
 }
 
-/* the two bits ANTIC sends in a colour clock, whatever they mean */
-static int an_bits(int cc, int left, int right)
+/* A pixel of a GTIA mode: the two bits ANTIC sends in colour clock cc, and
+ * those of the next one. */
+static int gtia_pixel(int cc, int left, int right)
 {
-    if (cc < left || cc >= right)
-        return 0;
-    int c = playfield.code[8 + cc - (playfield.scrolled & delay)] & 7;
-    return playfield.hires ? c & 3 : lores_an[c];
+    const uint8_t *code = playfield.code + 8 - (playfield.scrolled & delay);
+    int v[2];
+    for (int i = 0; i < 2; i++) {
+        int c = cc + i >= left && cc + i < right ? code[cc + i] & 7 : 0;
+        v[i] = playfield.hires ? c & 3 : lores_an[c];
+        /* in mode 10 a lo-res background in the second half mutes the first */
+        if (i && !c && !playfield.hires && prior >> 6 == 2 && cc + 1 >= left && cc + 1 < right && v[0] & 1)
+            return 8;
+    }
+    return v[0] << 2 | v[1];
+}
+
+/* ... its colour, under objects m */
+static uint8_t gtia_color(int v, uint8_t m)
+{
+    int players = m & 15, missiles = m >> 4, pf = 0;
+    if (prior & 0x10)                   /* fifth player: the missiles are PF3 */
+        pf = missiles ? 8 : 0;
+    else
+        players |= missiles;
+    if (prior >> 6 == 2) {              /* mode 10: nine colour registers */
+        if (v & 4)
+            pf |= 1 << (v & 3);
+        else if (v < 4)
+            players |= 1 << v;          /* they count as players, but do not collide */
+        return mix(pf, players);
+    }
+    if (players)
+        return mix(pf, players);
+    uint8_t c = col[pf ? PF3 : BAK];
+    if (prior >> 6 == 1)                /* mode 9: 16 luminances */
+        return (uint8_t)(c | v);
+    return (uint8_t)(v ? c | v << 4 : c & 0xF0);    /* mode 11: 16 hues */
 }
 
 /* GTIA modes 9, 10 and 11: two colour clocks make a pixel of four bits.
  * Mode 10 shows it one colour clock later. */
+static uint16_t gtia_plain[16];         /* the 16 pixels without an object */
+static int gtia_changed = 1;
+
 static void draw_gtia(int a, int b, int left, int right)
 {
-    int mode = prior >> 6;
+    const uint8_t *code = playfield.code + 8 - (playfield.scrolled & delay);
+    int late = prior >> 6 == 2, pair = -1, v = 0;
+    uint16_t plain = 0;
+    if (gtia_changed) {
+        gtia_changed = 0;
+        for (int i = 0; i < 16; i++)
+            gtia_plain[i] = TWICE(gtia_color(i, 0));
+    }
     for (int cc = a; cc < b; cc++) {
-        int first = (mode == 2 ? cc - 1 : cc) & ~1;
-        int v = an_bits(first, left, right) << 2 | an_bits(first + 1, left, right);
-        uint8_t m = pm[cc], c;
-        if (mode == 2) {
-            /* a background in the second half also mutes the first one */
-            int dark = !playfield.hires && first + 1 >= left && first + 1 < right &&
-                       !(playfield.code[8 + first + 1 - (playfield.scrolled & delay)] & 7);
-            int pf = (v & 4) && !dark ? 1 << (v & 3) : 0;
-            int p = v < 4 ? 1 << v : 0;     /* these count as players, but do not collide */
-            if (m)
-                collide(m, pf);
-            int players = m & 15, missiles = m >> 4;
-            if (prior & 0x10)
-                c = mix(pf | (missiles ? 8 : 0), players | p);
+        int first = (cc - late) & ~1;
+        if (first != pair) {
+            pair = first;
+            if (playfield.hires && first >= left && first + 1 < right)
+                v = (code[first] & 3) << 2 | (code[first + 1] & 3);
             else
-                c = mix(pf, players | missiles | p);
-        } else {
-            int players = m & 15, fifth = 0;
-            if (m)
-                collide(m, 0);
-            if (prior & 0x10)
-                fifth = m >> 4;
-            else
-                players |= m >> 4;
-            if (players)
-                c = mix(fifth ? 8 : 0, players);
-            else {
-                c = col[fifth ? PF3 : BAK];
-                if (mode == 1)
-                    c |= (uint8_t)v;
-                else
-                    c = (uint8_t)(v ? c | v << 4 : c & 0xF0);
-            }
+                v = gtia_pixel(first, left, right);
+            plain = gtia_plain[v];
         }
+        uint8_t m = pm[cc];
+        if (m)
+            collide(m, late && (v & 4) ? 1 << (v & 3) : 0);
         if (playfield.visible)
-            out[cc - 32] = TWICE(c);
+            out[cc - 32] = m ? TWICE(gtia_color(v, m)) : plain;
     }
 }
 
@@ -343,17 +370,19 @@ static void apply(int reg, uint8_t v)
             obj[4 + i].graf = (uint8_t)((v >> (2 * i)) << 6);
     else if (reg < 27) {
         col[reg - 18] = v & 0xFE;
-        colors_changed = 1;
+        colors_changed = gtia_changed = 1;
         gtia_border = col[BAK];
     } else if (reg == 27) {
         prior = (uint8_t)((prior & 0xC0) | (v & 0x3F));
-        if ((prior & 0x2F) != enabled_prior)
-            build_enabled();
-    } else if (reg == PRIOR_MODE)
+        gtia_changed = 1;
+        choose_table();
+    } else if (reg == PRIOR_MODE) {
         prior = (uint8_t)((prior & 0x3F) | v);
-    else if (reg == 30)
+        gtia_changed = 1;
+    } else if (reg == 30) {
         memset(coll, 0, sizeof coll);
-    else if (reg == PF_WIDTH)
+        last_hit = -1;
+    } else if (reg == PF_WIDTH)
         window = v;
     else
         delay = v;
@@ -432,8 +461,8 @@ void gtia_reset(void)
     grafm = vdelay = prior = new_prior = consol_out = 0;
     gtia_gractl = gtia_border = 0;
     drawn = queued = window = delay = hires_on = 0;
-    colors_changed = 1;
-    build_enabled();
+    colors_changed = gtia_changed = 1;
+    choose_table();
 }
 
 void gtia_write(int reg, uint8_t v)

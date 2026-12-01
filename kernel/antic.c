@@ -28,14 +28,13 @@ static uint8_t dmactl, chactl, hscrol, vscrol, pmbase, chbase, nmien, nmist;
 static uint16_t dlist, msc;             /* display list and memory scan counters */
 static uint8_t ir;                      /* instruction register */
 
-/* A register write in cycle n decides about DMA from cycle n + 2 on. These
- * are the values before the last write, and when that was. */
-static uint8_t dmactl_old, chbase_old, chactl_old;
-static uint32_t dmactl_when, chbase_when, chactl_when, nmist_when;
+/* A register write in cycle n decides about DMA from cycle n + 2 on. */
+static uint8_t dmactl_old;              /* before the last write, ... */
+static uint32_t dmactl_when, nmist_when, chars_when;    /* ... and when that was */
 
-static uint8_t latched(uint8_t now, uint8_t old, uint32_t when)
+static uint8_t dmactl_latched(void)
 {
-    return mach_clock - when < 2 ? old : now;
+    return mach_clock - dmactl_when < 2 ? dmactl_old : dmactl;
 }
 
 #define MODE        (ir & 15)
@@ -66,6 +65,14 @@ static struct {
 
 static uint8_t buf[48], buf_pos;        /* the line buffer and its address counter */
 static uint8_t names[8];                /* character names of the last 8 cycles */
+
+/* CHBASE and CHACTL as the fetches see them */
+static struct {
+    uint8_t written;                    /* one was written, and may not count yet */
+    uint8_t base, ctl;
+    uint8_t mask;                       /* the bits of a name that choose the character */
+    uint16_t row;                       /* address of this row of character 0 */
+} chars;
 
 /* Things that happen in some lines only, and the cycle they are due in. */
 #define NEVER 255
@@ -262,6 +269,27 @@ static void show_bitmap(int x, uint8_t v)
     }
 }
 
+static void set_chars(void)
+{
+    if (chars.written && mach_clock - chars_when >= 2) {
+        chars.written = 0;
+        chars.base = chbase;
+        chars.ctl = chactl;
+    }
+    int row = MODE == 5 || MODE == 7 ? L.row >> 1 : L.row & 7;
+    if (chars.ctl & 4)                  /* upside down */
+        row ^= 7;
+    chars.mask = MODE >= 6 ? 0x3F : 0x7F;
+    chars.row = (uint16_t)((chars.base & (MODE >= 6 ? 0xFE : 0xFC)) << 8 | row);
+}
+
+static uint16_t shape_address(uint8_t name)
+{
+    if (chars.written)
+        set_chars();
+    return (uint16_t)(chars.row | (name & chars.mask) << 3);
+}
+
 static int blank_row(uint8_t name)      /* the rows outside an 8-row character */
 {
     if ((name & 0x60) == 0x60 && MODE == 3)
@@ -279,9 +307,8 @@ static void show_shape(int x, uint8_t name, uint8_t v)
         if (dmactl & 3)
             L.inverse = name & 0x80;
         if (L.inverse) {
-            uint8_t c = latched(chactl, chactl_old, chactl_when);
-            if (c & 1) v = 0;
-            if (c & 2) v = (uint8_t)~v;
+            if (chars.ctl & 1) v = 0;
+            if (chars.ctl & 2) v = (uint8_t)~v;
         }
         p[0] |= pairs[v];
         break;
@@ -300,17 +327,6 @@ static void show_shape(int x, uint8_t name, uint8_t v)
         break;
     }
     }
-}
-
-static uint16_t shape_address(uint8_t name)
-{
-    uint8_t base = latched(chbase, chbase_old, chbase_when);
-    int row = MODE == 5 || MODE == 7 ? L.row >> 1 : L.row & 7;
-    if (latched(chactl, chactl_old, chactl_when) & 4)
-        row ^= 7;
-    if (MODE >= 6)
-        return (uint16_t)((base & 0xFE) << 8 | (name & 0x3F) << 3 | row);
-    return (uint16_t)((base & 0xFC) << 8 | (name & 0x7F) << 3 | row);
 }
 
 /* ---- the line buffer -------------------------------------------------------------
@@ -448,22 +464,19 @@ static int plain_cycle(int x, uint8_t use)
 static int any_cycle(int x, uint8_t use, uint16_t address, int wanted)
 {
     uint8_t taps = use & (T_NAME | T_BITMAP | T_SHAPE);
-    if (!L.first && !L.literal)
-        taps &= T_SHAPE;                    /* the others are replayed */
+    if (!L.first && !L.literal) {           /* names and bitmaps are replayed */
+        taps &= T_SHAPE;
+        if (taps) {
+            names[(x - 3) & 7] = buf_read();
+            buf_advance(x);
+        }
+    }
     if (use & C_DMA) {
         wanted = 1;
         if (L.first && (taps & (T_NAME | T_BITMAP)))
             address &= msc;
-        if (taps & T_SHAPE) {
-            if (!L.first && !L.literal) {
-                names[(x - 3) & 7] = buf_read();
-                buf_advance(x);
-            }
+        if (taps & T_SHAPE)
             address &= shape_address(names[(x - 3) & 7]);
-        }
-    } else if ((taps & T_SHAPE) && !L.first && !L.literal) {
-        names[(x - 3) & 7] = buf_read();
-        buf_advance(x);
     }
     if (use & C_PLAYER) {
         wanted = 1;
@@ -479,8 +492,8 @@ static int any_cycle(int x, uint8_t use, uint16_t address, int wanted)
                 deliver(x, taps, mach_bus);
             return 1;
         }
-        /* the byte the CPU is about to move */
         if (taps & (L.first ? T_NAME | T_BITMAP | T_SHAPE : T_SHAPE)) {
+            /* they will get the byte the CPU is about to move */
             capture_taps = taps;
             at_capture = (uint8_t)(x + 1);
             next_rare();
@@ -542,8 +555,10 @@ static void begin_mode(void)
         build(&special, 2, 1, L.ring2, 0);
         special.next[0] = special.next[1];
         pat = &special;
+        set_chars();
     } else {
         choose_pattern();
+        set_chars();
         if (L.active && !L.first && MODE >= 8)
             replay_bitmap();
     }
@@ -553,7 +568,7 @@ static void begin_mode(void)
  * the one in the register is executed again. */
 static int instruction(void)
 {
-    int on = (latched(dmactl, dmactl_old, dmactl_when) & 0x20) && !L.jvb;
+    int on = (dmactl_latched() & 0x20) && !L.jvb;
     int taken = 0, vs_before = VSCROLLED;
     if (L.literal)
         taken = any_cycle(1, special.use[1], on ? dlist : 0xFFFF, on);
@@ -619,7 +634,7 @@ static int line_start(void)
         begin_mode();
 
     /* players need missile DMA too, or GTIA would count wrong */
-    int missiles = L.active && (latched(dmactl, dmactl_old, dmactl_when) & 0x0C), taken = 0;
+    int missiles = L.active && (dmactl_latched() & 0x0C), taken = 0;
     if (missiles || use)
         taken = any_cycle(0, use, missiles ? pm_address(-1) : 0xFFFF, missiles);
     return taken;
@@ -745,9 +760,9 @@ void antic_write(int reg, uint8_t v)
             rebuild();
         break;
     case 0x1:
-        chactl_old = chactl;
-        chactl_when = mach_clock;
         chactl = v & 7;
+        chars.written = 1;
+        chars_when = mach_clock;
         break;
     case 0x2: dlist = (uint16_t)((dlist & 0xFF00) | v); break;
     case 0x3: dlist = (uint16_t)((dlist & 0x00FF) | v << 8); break;
@@ -767,9 +782,9 @@ void antic_write(int reg, uint8_t v)
         break;
     case 0x7: pmbase = v; break;
     case 0x9:
-        chbase_old = chbase;
-        chbase_when = mach_clock;
         chbase = v;
+        chars.written = 1;
+        chars_when = mach_clock;
         break;
     case 0xA:
         wsync_pipe |= 1;
@@ -810,7 +825,8 @@ void antic_reset(void)
     nmist = 0x1F;
     antic_write(0x0, 0);
     dmactl_old = 0;
-    chactl = chactl_old = hscrol = vscrol = pmbase = chbase = chbase_old = 0;
+    chactl = hscrol = vscrol = pmbase = chbase = 0;
+    memset(&chars, 0, sizeof chars);
     ir = 0;
     dlist = msc = 0;
     memset(&L, 0, sizeof L);
