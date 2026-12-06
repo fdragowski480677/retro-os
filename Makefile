@@ -154,7 +154,7 @@ $(BUILD)/sndtest: host/sndtest.c kernel/pokeysnd.c kernel/pokeytim.c kernel/soun
 $(BUILD)/pokeytest: host/pokeytest.c kernel/pokey.c kernel/pokeytim.c $(wildcard kernel/*.h)
 	@mkdir -p $(@D)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
-	    -DHOST_SIM -Ikernel -o $@ host/pokeytest.c kernel/pokey.c kernel/pokeytim.c
+	    -DHOST_SIM -Ikernel -o $@ host/pokeytest.c kernel/pokeytim.c
 
 test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/cyctest $(BUILD)/coretest
 	$(BUILD)/cyctest

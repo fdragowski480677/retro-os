@@ -1,7 +1,6 @@
 /* pokey.c - POKEY (see pokey.h). */
 #include "pokey.h"
 #include "cpu6502.h"
-#include "keyboard.h"
 #include "machine.h"
 #include "sio.h"
 #include "pokeypoly.h"
@@ -338,17 +337,12 @@ unsigned pokey_serial_in_time(void)
 
 #define LINE       114
 #define KEY_DELAY  5                    /* from the clock pulse to the interrupt */
-#define FRAME      312                  /* scan lines */
+#define FRAME      (312 * LINE)
 
 enum { K_UP, K_PRESSED, K_DOWN, K_RELEASED };
 
-static volatile struct {                /* the PC's keys, set by its interrupt */
-    int8_t code, fresh;                 /* -1 = none; fresh: pressed since last frame */
-    uint8_t shift, ctrl;
-} pc = { .code = -1, .fresh = -1 };
-
 static struct {                         /* the switches POKEY sees */
-    int8_t code;
+    int8_t code;                        /* -1 = no key */
     uint8_t shift, ctrl;
     uint16_t brk;                       /* BREAK: lines until it is released */
 } keys;
@@ -360,12 +354,19 @@ static struct {
     uint8_t on, awake;
 } scan;
 
-static struct {                         /* keys to be typed */
-    uint8_t q[16], n;
-    uint8_t last, pressed;
-    uint16_t lines;                     /* to hold it at most */
-    uint32_t released;
-} typing;
+/* What happens to the PC's keys waits in a queue until the scan has seen
+ * what happened before: nothing gets lost, however fast somebody types. */
+#define QUEUE  32
+#define NO_KEY 0x100                    /* a state is like KBCODE, or NO_KEY + SHIFT, CONTROL */
+
+static volatile struct {                /* the PC's interrupt writes here */
+    uint16_t state[QUEUE], newest;
+    uint8_t in, out;
+    uint8_t brk;
+} pc = { .newest = NO_KEY };
+
+static uint16_t last_key;               /* the key pressed last */
+static uint32_t key_since;              /* when it was pressed (or the scan began), or released */
 
 static void key_event(void);
 
@@ -383,6 +384,8 @@ static void scan_enable(int on)
     if (on && !scan.on) {
         scan.on = 1;
         scan.zero = ptim_pulse15(&tim, mach_clock + 1);
+        if (keys.code >= 0)
+            key_since = mach_clock;     /* a held key has to be found again */
         scan_wake();
     } else if (!on && scan.on) {
         scan.on = scan.awake = 0;
@@ -447,103 +450,106 @@ static void scan_key(int c)
     }
 }
 
-/* Type the queued keys, one line at a time: press, wait until the scan has
- * got it, hold it for two frames (less if more keys are waiting), release,
- * wait until the scan has noticed. The same key again has to wait for the
- * OS to be done with its own debouncing. */
-static void type_step(void)
+static void set_keys(uint16_t state)
 {
-    if (typing.pressed) {
-        if (typing.lines) {
-            typing.lines--;
-            if (scan.state != K_DOWN || !typing.n)
-                return;                 /* not found yet, or no hurry */
-        } else if (kbd_key_down() && !typing.n)
-            return;                     /* the PC's key is still down */
-        typing.pressed = 0;
-        typing.released = mach_clock;
-        keys.code = -1;
-        keys.shift = keys.ctrl = 0;
-    } else if (typing.n && scan.state == K_UP) {
-        if (typing.q[0] == typing.last && mach_clock - typing.released < 4 * FRAME * LINE)
-            return;
-        typing.last = typing.q[0];
-        typing.n--;
-        for (int i = 0; i < typing.n; i++)
-            typing.q[i] = typing.q[i + 1];
-        typing.pressed = 1;
-        typing.lines = 2 * FRAME;
-        keys.code = (int8_t)(typing.last & 0x3F);
-        keys.shift = typing.last >> 6 & 1;
-        keys.ctrl = typing.last >> 7;
+    int code = state & NO_KEY ? -1 : state & 0x3F;
+    if (code != keys.code) {
+        key_since = mach_clock;
+        if (code >= 0)
+            last_key = state;
     }
+    keys.code = (int8_t)code;
+    keys.shift = state >> 6 & 1;
+    keys.ctrl = state >> 7 & 1;
+}
+
+/* Is it time for the next state in the queue? A key is held for two frames
+ * (less if more keys are waiting), because some programs look only once per
+ * frame. The same key has to stay up until the OS is done with debouncing. */
+static void next_state(void)
+{
+    if (pc.in == pc.out || scan.shift != keys.shift || scan.ctrl != keys.ctrl)
+        return;
+    uint16_t next = pc.state[pc.out % QUEUE];   /* only now: the PC may just add it */
+    uint32_t age = mach_clock - key_since;
+    if (keys.code < 0) {
+        if (scan.state != K_UP || (next == last_key && age < 4 * FRAME))
+            return;
+    } else if (age < 2 * FRAME) {
+        if (scan.state != K_DOWN || scan.compare != keys.code)
+            return;                     /* not found yet */
+        if ((next & NO_KEY) && !pokey_key_pending())
+            return;
+    }
+    set_keys(next);
+    pc.out++;
 }
 
 static void key_event(void)
 {
     uint32_t n = (mach_clock - KEY_DELAY - scan.zero) / LINE;
     scan.zero += n / 64 * 64 * LINE;
-    type_step();
+    next_state();
     scan_key((int)(n % 64));
     if (keys.brk)
         keys.brk--;
-    if (keys.code >= 0 || keys.brk || scan.brk || scan.state != K_UP || typing.n || typing.pressed
+    if (keys.code >= 0 || keys.brk || scan.brk || scan.state != K_UP || pc.in != pc.out
         || scan.shift != keys.shift || scan.ctrl != keys.ctrl)
         mach_schedule(EV_KEYSCAN, scan.zero + (n % 64 + 1) * LINE + KEY_DELAY, key_event);
     else
         scan.awake = 0;
 }
 
-void pokey_key(int code)
+static void push(uint16_t state)
 {
-    if (typing.n < sizeof typing.q)
-        typing.q[typing.n++] = (uint8_t)code;
-    scan_wake();
+    uint32_t flags = irq_save();
+    if (state != pc.newest) {
+        if ((uint8_t)(pc.in - pc.out) < QUEUE)      /* otherwise it replaces the newest */
+            pc.in++;
+        pc.state[(uint8_t)(pc.in - 1) % QUEUE] = state;
+        pc.newest = state;
+    }
+    irq_restore(flags);
 }
 
-int pokey_key_pending(void)
-{
-    return typing.n;
-}
-
-/* Called by the PC's keyboard interrupt: only note it down. */
 void pokey_key_set(int code6_or_minus1, int shift, int ctrl)
 {
-    if (code6_or_minus1 >= 0 && code6_or_minus1 != pc.code)
-        pc.fresh = (int8_t)(code6_or_minus1 & 0x3F);
-    pc.code = (int8_t)(code6_or_minus1 < 0 ? -1 : code6_or_minus1 & 0x3F);
-    pc.shift = shift != 0;
-    pc.ctrl = ctrl != 0;
+    int key = code6_or_minus1 < 0 ? NO_KEY : code6_or_minus1 & 0x3F;
+    push((uint16_t)(key | (shift ? 0x40 : 0) | (ctrl ? 0x80 : 0)));
+}
+
+void pokey_key(int code)
+{
+    push((uint16_t)(code & 0xFF));
+    push(NO_KEY);
 }
 
 void pokey_break(void)
 {
-    keys.brk = 2 * 64;
-    scan_wake();
+    pc.brk = 1;
 }
 
-/* The PC's keys reach the switches here, so each state lasts for a frame,
- * long enough for the scan. A key that came and went is held for one. */
+int pokey_key_pending(void)
+{
+    int n = pc.brk;
+    for (uint8_t i = pc.out; i != pc.in; i++)
+        n += !(pc.state[i % QUEUE] & NO_KEY);
+    return n;
+}
+
 static void read_pc_keys(void)
 {
     uint32_t flags = irq_save();
-    int code = pc.code;
-    if (pc.fresh >= 0) {
-        if (pc.fresh == keys.code)
-            code = -1;                  /* pressed again: let it be released first */
-        else {
-            code = pc.fresh;
-            pc.fresh = -1;
-        }
-    }
-    if (!typing.pressed && !typing.n) {
-        keys.code = (int8_t)code;
-        keys.shift = pc.shift || kbd_shift();
-        keys.ctrl = pc.ctrl;
-    }
-    irq_restore(flags);
-    if (keys.code >= 0 || keys.shift != scan.shift || keys.ctrl != scan.ctrl)
+    if (pc.brk)
+        keys.brk = 2 * 64;
+    pc.brk = 0;
+    if (!scan.on) {                     /* nobody looks, so it does get lost */
+        set_keys(pc.newest);
+        pc.out = pc.in;
+        keys.brk = 0;
+    } else if (pc.in != pc.out || keys.brk)
         scan_wake();
+    irq_restore(flags);
 }
 
 /* ---- paddles ----------------------------------------------------------------
@@ -726,6 +732,7 @@ static void skctl_write(uint8_t v)
 void pokey_reset(void)
 {
     static const int ev[] = { EV_TIMER1, EV_TIMER2, EV_TIMER4, EV_SEROUT, EV_SERIN, EV_POKEY, EV_KEYSCAN };
+    uint32_t flags;
     for (unsigned i = 0; i < sizeof ev / sizeof ev[0]; i++)
         mach_cancel(ev[i]);
     tim.tick = timer_tick;
@@ -744,9 +751,12 @@ void pokey_reset(void)
         sound_poke(r, 0);
     memset(&keys, 0, sizeof keys);
     memset(&scan, 0, sizeof scan);
-    memset(&typing, 0, sizeof typing);
     keys.code = -1;
-    typing.last = 0xFF;
+    last_key = 0xFFFF;                  /* none */
+    flags = irq_save();
+    pc.out = pc.in;                     /* what is held has no effect until it changes */
+    pc.brk = 0;
+    irq_restore(flags);
     pots.running = pots.busy = pots.charged = 0;
     for (int i = 0; i < 8; i++)
         pots.pot[i] = POT_NEVER;

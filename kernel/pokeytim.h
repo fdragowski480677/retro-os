@@ -39,6 +39,7 @@ struct pokeytim {
     uint8_t step[4];        /* cycles between two pulses of the clock, 0 = none */
     uint32_t base28, base114;   /* cycles of some past pulses of the slow clocks */
     uint32_t resync;        /* two-tone: no reload of 1 and 2 before this cycle */
+    uint32_t changed;       /* when the clocks were changed last */
     struct ptimer {
         uint32_t when;
         uint16_t left;

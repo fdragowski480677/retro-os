@@ -13,6 +13,7 @@
 #include "pokeytim.h"
 #include "sio.h"
 #include "sound.h"
+#include "../kernel/pokey.c"
 
 static int checks, failed;
 
@@ -52,9 +53,6 @@ void sio_byte_out(uint8_t byte, unsigned cycles_per_bit)
     sent_byte[sent_n & 15] = byte;
     sent_bit[sent_n++ & 15] = (int)cycles_per_bit;
 }
-static int pc_key_down;
-int kbd_key_down(void) { return pc_key_down; }
-int kbd_shift(void) { return 0; }
 
 /* go to cycle t: everything due at its start has happened */
 static void at(uint32_t t)
@@ -281,6 +279,13 @@ static void test_slow_clocks(void)
     wr(0, SKCTL, 3); wr(4, IRQEN, 2);
     wr(30, AUDCTL, 0x10);                   /* one pulse each has been */
     irq_at("joined in mid-count", 2, 20 + (4 + 256) * 28 + 8);
+    /* the low half's clock changes just after it went round (pulse 16): one
+     * more pulse at 1.77 MHz, then the other 255 at 64 kHz */
+    init_at_T(0x50);
+    wr(-90, AUDF1, 9); wr(-90, AUDF2, 1);
+    wr(0, SKCTL, 3); wr(4, STIMER, 0); wr(5, IRQEN, 2);
+    wr(17, AUDCTL, 0x10);
+    irq_at("joined, slower after going round", 2, 20 + 254 * 28 + 8);
 }
 
 /* ---- two-tone mode -------------------------------------------------------- */
@@ -334,6 +339,15 @@ static void test_two_tone(void)
         else
             expect(rd(115, IRQST) & 1, "two-tone: timer 1 not stopped %d cycles later", d + 1);
     }
+    /* two-tone mode ends in the cycle timer 2 restarts both: the restart
+     * comes all the same, and timer 1's own reload waits for it */
+    fresh();
+    wr(-100, AUDCTL, 0x40); wr(-99, AUDF2, 3); wr(-98, AUDF1, 98);
+    wr(-90, SKCTL, 0);
+    wr(0, SKCTL, 0x8B); wr(4, STIMER, 0); wr(5, IRQEN, 1);
+    wr(106, SKCTL, 0x83);
+    irq_at("two-tone ended, timer 1", 1, 110); ack(111, 1);
+    irq_at("two-tone ended, timer 1, loop 2", 1, 110 + 102 + 1);
     /* both restart each other: 3 cycles more */
     fresh();
     wr(-100, AUDCTL, 0x40); wr(-99, AUDF2, 3); wr(-98, AUDF1, 98);
@@ -997,17 +1011,18 @@ static int look(int n, int c) { return 79 + 5 + (n * 64 + c) * LINE; }
 static void keyboard(void)                  /* init mode ends at T */
 {
     pokey_key_set(-1, 0, 0);
-    pc_key_down = 0;
     init_at_T(0);
     pokey_frame();
     wr(-50, SKRES, 0);
 }
 
-static void press(int t, int code, int shift, int ctrl)
+static void press(int t, int code, int shift, int ctrl)     /* the switches themselves */
 {
     at(T + (uint32_t)t);
-    pokey_key_set(code, shift, ctrl);
-    pokey_frame();
+    keys.code = (int8_t)code;
+    keys.shift = (uint8_t)shift;
+    keys.ctrl = (uint8_t)ctrl;
+    scan_wake();
 }
 
 #define key_down() (!(pokey_read(SKSTAT) & 4))
@@ -1041,14 +1056,11 @@ static void test_keyboard(void)
     press(look(1, 0x21) - 50, 0x21, 0, 0);
     press(look(1, 0x21) + 50, -1, 0, 0);
     at(T + (uint32_t)look(5, 0));
-    /* ... the frame routine holds a short press for one call */
     press(look(5, 0x10), 0x22, 0, 0);
     irq_at("after a bounce", KEY, look(6, 0x22));
     expect(pokey_read(KBCODE) == 0x22, "KBCODE after a bounce");
     press(look(7, 0x22) - 50, -1, 0, 0);
-    at(T + (uint32_t)look(7, 0x22) + 50);
-    pokey_key_set(0x22, 0, 0);
-    pokey_frame();
+    press(look(7, 0x22) + 50, 0x22, 0, 0);
     at(T + (uint32_t)look(12, 0));
     expect(key_down(), "a short gap is no release");
 
@@ -1106,114 +1118,275 @@ static void test_keyboard(void)
     wr(look(9, 1), SKCTL, 1);
     expect(!key_down() && pokey_read(KBCODE) == 0x11, "scan disabled");
     pokey_break();
+    pokey_frame();
     expect(rd(look(12, 0), IRQST) & BRK, "BREAK without the scan");
+    wr(look(12, 1), SKCTL, 3);
+    pokey_frame();
+    expect(rd(look(15, 0), IRQST) & BRK, "BREAK without the scan is forgotten");
 
     /* BREAK: once per press, at key $30 */
     keyboard();
     wr(0, SKCTL, 3); wr(4, IRQEN, BRK);
     at(T + 10);
     pokey_break();
+    expect(pokey_key_pending() == 1, "BREAK pending");
+    pokey_frame();
+    expect(!pokey_key_pending(), "BREAK not pending");
     irq_at("BREAK", BRK, look(0, 0x30));
     ack(look(0, 0x31), BRK);
     expect(rd(look(8, 0), IRQST) & BRK, "BREAK once");
     expect(!key_down(), "BREAK is not a key");
     pokey_break();
+    pokey_frame();
     irq_at("BREAK again", BRK, look(8, 0x30));
     keyboard();                             /* disabled: lost */
     wr(0, SKCTL, 3);
     at(T + 10);
     pokey_break();
+    pokey_frame();
     wr(look(0, 0x31), IRQEN, BRK);
     expect(rd(look(4, 0), IRQST) & BRK, "BREAK is not remembered");
 
-    /* a key that comes and goes between two frames is not lost, and neither
-     * is the same key twice */
+    events = 0;                             /* nothing pressed: no scan */
+    at(mach_clock + 1000000);
+    expect(events == 0, "%lu events of an idle keyboard", events);
+}
+
+/* ---- the PC's keys -------------------------------------------------------- */
+
+static int got[300], got_n;                 /* what the keyboard interrupt found */
+static int down_lines, up_lines;            /* since the key was pressed, released */
+
+static void lines(int n)                    /* n scan lines of a machine with an OS */
+{
+    for (; n > 0; n--) {
+        static int in_frame;
+        at(mach_clock + LINE);
+        if (++in_frame >= 312) {
+            in_frame = 0;
+            pokey_frame();
+        }
+        if (!(pokey_read(IRQST) & KEY)) {
+            expect(key_down(), "key found, but SKSTAT says none");
+            if (got_n < (int)(sizeof got / sizeof got[0]))
+                got[got_n++] = pokey_read(KBCODE);
+            pokey_write(IRQEN, 0);
+            pokey_write(IRQEN, KEY);
+        }
+        down_lines = key_down() ? down_lines + 1 : 0;
+        up_lines = key_down() ? 0 : up_lines + 1;
+    }
+}
+
+static void frames(int n) { lines(n * 312); }
+
+static void pc_keyboard(void)
+{
     keyboard();
     wr(0, SKCTL, 3); wr(4, IRQEN, KEY);
-    at(T + 1000);
-    int found = 0;
+    got_n = 0;
+    frames(1);
+}
+
+static void found(const char *what, const uint8_t *want, int n)
+{
+    expect(got_n == n, "%s: %d keys found, not %d", what, got_n, n);
+    for (int i = 0; i < n && i < got_n; i++)
+        expect(got[i] == want[i], "%s: key %d is %02X, not %02X", what, i, got[i], want[i]);
+    got_n = 0;
+}
+#define found_keys(what, ...) do { const uint8_t w_[] = { __VA_ARGS__ }; found(what, w_, sizeof w_); } while (0)
+
+static void test_pc_keys(void)
+{
+    /* held is held */
+    pc_keyboard();
+    pokey_key_set(0x15, 0, 0);
+    expect(pokey_key_pending() == 1, "pending");
+    frames(2);
+    expect(key_down() && !pokey_key_pending(), "pressed");
+    for (int f = 0; f < 100; f++) {
+        pokey_key_set(0x15, 0, 0);          /* the PC repeats it */
+        frames(1);
+        expect(key_down(), "held, frame %d", f);
+    }
+    pokey_key_set(-1, 0, 0);
+    frames(2);
+    expect(!key_down(), "released");
+    found_keys("a held key", 0x15);
+
+    /* between two frames: a short press, and the same key twice */
     pokey_key_set(0x15, 0, 0);
     pokey_key_set(-1, 0, 0);
-    for (int f = 0; f < 10; f++) {
-        if (f == 1) {                       /* again, while POKEY sees the first */
-            pokey_key_set(0x15, 0, 0);
-            pokey_key_set(-1, 0, 0);
-        }
-        pokey_frame();
-        for (int l = 0; l < 312; l++) {
-            at(mach_clock + LINE);
-            if (!(pokey_read(IRQST) & KEY)) {
-                found++;
-                pokey_write(IRQEN, 0);
-                pokey_write(IRQEN, KEY);
-            }
-        }
-    }
-    expect(found == 2, "two short presses: %d found", found);
+    frames(8);
+    pokey_key_set(0x15, 0, 0);
+    pokey_key_set(-1, 0, 0);
+    pokey_key_set(0x15, 0, 0);
+    pokey_key_set(-1, 0, 0);
+    frames(12);
+    found_keys("short presses", 0x15, 0x15, 0x15);
 
-    /* typed keys */
-    keyboard();
-    wr(0, SKCTL, 3); wr(4, IRQEN, KEY);
+    /* the next key is pressed before the last one is released */
+    pokey_key_set(0x2A, 0, 0);
+    pokey_key_set(0x12, 0, 0);
+    pokey_key_set(0x3A, 0, 0);
+    frames(3);
+    expect(key_down(), "the last one is held");
+    found_keys("rolling", 0x2A, 0x12, 0x3A);
+    frames(10);
+    expect(key_down(), "... and stays so");
+    pokey_key_set(-1, 0, 0);
+    frames(3);
+
+    /* SHIFT belongs to the key it was pressed with, and is seen by itself */
+    pokey_key_set(-1, 1, 0);
+    frames(2);
+    expect(!(pokey_read(SKSTAT) & 8) && !key_down(), "SHIFT held");
+    pokey_key_set(0x0D, 1, 0);
+    pokey_key_set(-1, 1, 0);
+    pokey_key_set(-1, 0, 0);
+    pokey_key_set(0x0D, 0, 0);
+    pokey_key_set(-1, 0, 0);
+    pokey_key_set(0x0D, 0, 1);
+    pokey_key_set(-1, 0, 1);
+    pokey_key_set(-1, 0, 0);
+    frames(12);
+    expect(pokey_read(SKSTAT) & 8, "SHIFT released");
+    found_keys("SHIFT and CONTROL", 0x4D, 0x0D, 0x8D);
+    pokey_key_set(0x0D, 0, 0);              /* while a key is held */
+    frames(4);
+    pokey_key_set(0x0D, 1, 0);
+    frames(2);
+    expect(!(pokey_read(SKSTAT) & 8) && key_down(), "SHIFT with a held key");
+    found_keys("SHIFT is not a new key", 0x0D);
+    pokey_key_set(-1, 0, 0);
+    frames(4);
+
+    /* keys that cannot be found (CONTROL+SHIFT and a key of their rows) do
+     * not stop the rest */
+    pokey_key_set(0x00, 1, 1);
+    pokey_key_set(-1, 0, 0);
+    pokey_key_set(0x21, 0, 0);
+    pokey_key_set(-1, 0, 0);
+    frames(8);
+    found_keys("after a phantom", 0x21);
+
+    /* too much at once: some is lost, but not the end */
+    for (int i = 0; i < 100; i++) {
+        pokey_key_set(i % 64, 0, 0);
+        pokey_key_set(-1, 0, 0);
+    }
+    pokey_key_set(0x08, 0, 0);
+    frames(40);
+    expect(got_n > 10 && got[got_n - 1] == 0x08 && key_down(), "an overflow: %d keys", got_n);
+    pokey_key_set(-1, 0, 0);
+    frames(4);
+    expect(!key_down(), "released after an overflow");
+
+    /* nobody scans the keyboard: keys get lost, and nothing is pending */
+    got_n = 0;
+    pokey_write(SKCTL, 1);
+    pokey_key_set(0x08, 0, 0);
+    pokey_key_set(-1, 0, 0);
+    pokey_key(0x15);
+    frames(1);
+    expect(!pokey_key_pending(), "pending for ever");
+    pokey_write(SKCTL, 3);
+    frames(4);
+    found("scan disabled", 0, 0);
+    pokey_write(SKCTL, 1);
+    pokey_key_set(0x08, 0, 0);
+    frames(2);
+    pokey_write(SKCTL, 3);                  /* except what is still held */
+    frames(2);
+    found_keys("held when the scan begins", 0x08);
+    pokey_write(SKCTL, 0);                  /* a short pause does not disturb the queue */
+    pokey_key(0x15);
+    pokey_write(SKCTL, 3);
+    frames(6);
+    found_keys("a short pause", 0x08, 0x15);
+
+    /* a key held during a reset has no effect until it is pressed again */
+    pokey_key_set(0x08, 0, 0);
+    frames(3);
+    got_n = 0;
+    pokey_reset();
+    pokey_write(IRQEN, KEY);
+    for (int f = 0; f < 5; f++) {
+        pokey_key_set(0x08, 0, 0);
+        frames(1);
+    }
+    expect(!key_down(), "held during a reset");
+    pokey_key_set(-1, 0, 0);
+    pokey_key_set(0x08, 0, 0);
+    pokey_key_set(-1, 0, 0);
+    frames(5);
+    found_keys("after a reset", 0x08);
+
+    /* typed keys: as fast as the scan allows, not lost, not doubled */
     static const uint8_t text[] = { 0x39, 0x2A, 0x40, 0x00, 0x08, 0x0C, 0x8D, 0xFF, 0x21 };
-    unsigned got = 0, down = 0;
+    pc_keyboard();
     for (unsigned i = 0; i < sizeof text; i++)
         pokey_key(text[i]);
-    int last_up = 0;
-    for (int l = 0; l < 312 * 30; l++) {
-        at(mach_clock + LINE);
-        if (l % 312 == 0)
-            pokey_frame();
-        if (!(pokey_read(IRQST) & KEY)) {
-            expect(got < sizeof text && pokey_read(KBCODE) == text[got], "typed key %u: %02X",
-                   got, pokey_read(KBCODE));
-            expect(key_down(), "typed key is held");
-            got++;
-            if (got == sizeof text)
-                expect(!pokey_key_pending(), "pending");
-            pokey_write(IRQEN, 0);
-            pokey_write(IRQEN, KEY);
-            last_up = l;
-        }
-        down += (unsigned)key_down();
-    }
-    expect(got == sizeof text, "%u typed keys", got);
-    expect(last_up < 312 * 10, "typing took %d lines", last_up);
+    expect(pokey_key_pending() == sizeof text, "%d pending", pokey_key_pending());
+    frames(10);
+    found("typed keys", text, sizeof text);
+    expect(!pokey_key_pending(), "pending");
+    frames(2);
     expect(!key_down(), "typed keys are released");
-    keyboard();                             /* the same key twice: up for 4 frames */
-    wr(0, SKCTL, 3); wr(4, IRQEN, KEY);
+    pokey_key(0x21);                        /* the same key twice: up for 4 frames */
     pokey_key(0x21);
-    pokey_key(0x21);
-    got = 0;
+    while (got_n < 1) lines(1);
+    while (key_down()) lines(1);
     int up = 0;
-    for (int l = 0; l < 312 * 20; l++) {
-        at(mach_clock + LINE);
-        if (!(pokey_read(IRQST) & KEY)) {
-            if (got++ == 1)
-                expect(up > 3 * 312, "the same key again after %d lines", up);
-            pokey_write(IRQEN, 0);
-            pokey_write(IRQEN, KEY);
-        }
-        up = key_down() ? 0 : up + 1;
-    }
-    expect(got == 2, "the same key twice: %u", got);
-    keyboard();                             /* a lone key is held for a while */
-    wr(0, SKCTL, 3);
-    pokey_key(0x21);
-    for (int l = down = 0; l < 312 * 10; l++) {
-        at(mach_clock + LINE);
-        down += (unsigned)key_down();
-    }
-    expect(down > 2 * 312 - 130 && down < 4 * 312, "a typed key is down for %u lines", down);
-    keyboard();                             /* as long as the PC's key */
-    wr(0, SKCTL, 3);
-    pc_key_down = 1;
-    pokey_key(0x21);
-    at(T + 312 * 20 * LINE);
-    expect(key_down(), "held on the PC");
-    pc_key_down = 0;
-    at(T + 312 * 22 * LINE);
-    expect(!key_down(), "released on the PC");
+    while (got_n < 2 && up < 5000) up += !key_down(), lines(1);
+    expect(up > 3 * 312 && up < 5 * 312, "the same key again after %d lines", up);
+    frames(3);
+    got_n = 0;
+    pokey_key(0x21);                        /* a lone key is held for a while */
+    while (got_n < 1) lines(1);
+    int down = 0;
+    while (key_down()) down++, lines(1);
+    expect(down > 312 && down < 3 * 312, "a typed key is down for %d lines", down);
 
+    /* a fast typist, 200 times: presses, rolls, SHIFT, frames now and then */
+    pc_keyboard();
+    uint8_t want[300];
+    int n = 0, held = -1, shift = 0;
+    for (int i = 0; i < 600; i++) {
+        switch (rnd(4)) {
+        case 0:
+            shift = !shift;
+            pokey_key_set(held, shift, 0);
+            break;
+        case 1:
+            held = -1;
+            pokey_key_set(held, shift, 0);
+            break;
+        default: {
+            int c = (int)rnd(6) * 9;        /* often the same one */
+            if (c == held)
+                break;
+            held = c;
+            pokey_key_set(held, shift, 0);
+            want[n++] = (uint8_t)(c | shift << 6);
+            break;
+        }
+        }
+        lines((int)rnd(400));
+        for (int w = 0; pokey_key_pending() > 8; w++) {
+            expect(w < 1000, "the queue does not move");
+            frames(1);
+        }
+        if (n == sizeof want || i == 599) {
+            frames(60);
+            found("a fast typist", want, n);
+            n = 0;
+        }
+    }
+    pokey_key_set(-1, 0, 0);
+    frames(5);
+    expect(!key_down(), "the typist has gone");
     events = 0;                             /* nothing pressed: no scan */
     at(mach_clock + 1000000);
     expect(events == 0, "%lu events of an idle keyboard", events);
@@ -1331,6 +1504,7 @@ int main(void)
     test_loopback();
     test_two_tone_out();
     test_keyboard();
+    test_pc_keys();
     test_pots();
     for (int i = 0; i < 20; i++) {
         test_random(0x61, 0, 0, 20);

@@ -10,13 +10,14 @@ void pokey_write(int reg, uint8_t v);
 uint8_t pokey_random(void);             /* RANDOM */
 
 /* The keyboard, in one of two ways. The PC keyboard driver says what is held
- * down now, whenever it changes (safe in an interrupt): */
+ * down now, whenever that changes (not when the PC repeats a key); or a key
+ * is typed: pressed, held for two frames, released; a KBCODE value. Both may
+ * be called in an interrupt. POKEY's switches follow as fast as its scan can
+ * see them, so nothing gets lost. */
 void pokey_key_set(int code6_or_minus1, int shift, int ctrl);
-/* ... or a key is typed: pressed, held long enough, released; KBCODE values,
- * queued (up to 16). */
 void pokey_key(int code);
-int  pokey_key_pending(void);           /* keys that still wait to be pressed */
 void pokey_break(void);                 /* the BREAK key was hit */
+int  pokey_key_pending(void);           /* keys that still wait to be pressed */
 void pokey_frame(void);                 /* once per frame: look at the PC's keys */
 extern uint8_t pokey_kbcode, pokey_irqst, pokey_irqen;
 

@@ -5,6 +5,7 @@
 #include "arch.h"
 #include "io.h"
 #include "memmap.h"
+#include "pokey.h"
 #include "sound.h"
 #ifndef HOST_SIM
 #include "idt.h"
@@ -205,6 +206,8 @@ static const char shift_map[] =
     "ZXCVBNM<>?\0*\0 ";
 
 static int lshift, rshift, lctrl, rctrl, lalt, extended, pause_skip;
+static uint8_t held_sc;                     /* scan code of the key pressed last, 0 = released */
+static int held_code = -1;                  /* ... and what it is on the Atari */
 
 static void wait_input_empty(void)
 {
@@ -306,27 +309,37 @@ static void keyboard_irq(struct regs *r)
     }
     if (stick_bit(sc))
         stick_bits = down ? stick_bits | stick_bit(sc) : stick_bits & ~stick_bit(sc);
-    key_down = down;
-    if (down) {
+    int repeat = down && sc == held_sc;     /* the PC's auto-repeat; the machine has its own */
+    if (down)
+        held_sc = sc;
+    else if (sc == held_sc) {
+        held_sc = 0;
+        held_code = -1;
+    }
+    key_down = held_sc != 0;
+    if (down && !(repeat && machine_active)) {
         int shift = lshift || rshift, ctrl = lctrl || rctrl;
+        held_code = -1;
         if (sc == 0x3F)
             reset_request = shift ? 2 : 1;                  /* F5 */
         else if (sc == 0x40) {
-            int code = K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0);
-            if (machine_active)
-                machine_key(code);                          /* XL: HELP is a key */
-            else
-                vmem[HELPFG] = (uint8_t)code;
+            held_code = K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0);
+            if (!machine_active)
+                vmem[HELPFG] = (uint8_t)held_code;
         } else if (sc == 0x41)
             kbd_break();                                    /* F7 = BREAK */
         else {
-            int code = translate(sc, shift, ctrl);
-            if (code >= 0)
-                kbd_press(code);
+            held_code = translate(sc, shift, ctrl);
+            if (held_code >= 0 && !machine_active)
+                kbd_press(held_code);
         }
     }
 done:
     extended = 0;
+    if (held_code >= 0)                     /* POKEY sees the keys themselves */
+        pokey_key_set(held_code & 0x3F, held_code & KEY_SHIFT, held_code & KEY_CTRL);
+    else
+        pokey_key_set(-1, lshift || rshift, lctrl || rctrl);
 }
 
 void kbd_init(void)

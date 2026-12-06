@@ -73,7 +73,7 @@ static void count(struct pokeytim *x, int i, unsigned left, uint32_t t)
 
 static void load(struct pokeytim *x, int i, uint32_t when, uint32_t now)
 {
-    if (i < 2 && (x->skctl & 8) && after(x->resync, when))
+    if (i < 2 && after(x->resync, when))
         when = x->resync;
     if (after(when, now)) {             /* AUDF can still change until then */
         x->t[i].state = T_LOAD;
@@ -96,7 +96,9 @@ static void underflow(struct pokeytim *x, int i, uint32_t now)
     struct ptimer *t = &x->t[i];
     uint32_t c = t->when, n = 1;
     if (joined_low(x, i)) {             /* the low half goes on counting from $FF */
-        if (x->step[i])
+        if (!after(c - 2, x->changed))  /* its clock is not the same any more */
+            count(x, i, 256u - t->left, x->changed + 1);
+        else if (x->step[i])
             t->when = c + 256u * x->step[i];
         else {
             t->state = T_WAIT;
@@ -163,8 +165,8 @@ void ptim_run(struct pokeytim *x, uint32_t now)
     if (now - x->base28 > AGE) {
         x->base28 += AGE / 28 * 28;
         x->base114 += AGE / 114 * 114;
-        if (after(now, x->resync))
-            x->resync = now;
+        x->resync = after(now, x->resync) ? now : x->resync;
+        x->changed = after(now - AGE, x->changed) ? now - AGE : x->changed;
     }
 }
 
@@ -173,19 +175,20 @@ static void set_clocks(struct pokeytim *x, uint8_t audctl, uint8_t skctl, uint32
 {
     unsigned left[4];
     for (int i = 0; i < 4; i++) {
-        const struct ptimer *t = &x->t[i];
+        struct ptimer *t = &x->t[i];
         uint32_t p = t->when - 2;       /* the pulse that decides */
+        unsigned s = x->step[i];
         left[i] = 0;
         if (t->state == T_WAIT)
             left[i] = t->left;
-        else if (t->state == T_COUNT && after(p, now)) {
-            unsigned s = x->step[i];
-            if (s)
-                left[i] = (p - pulse(x, s, now + 1)) / s + 1;
-            else if ((audctl ^ x->audctl) & (i == 1 ? 0x10 : 0x08))
-                left[i] = 1;            /* parted before the low half's pulse came */
-        }                               /* else it has been: nothing stops it */
+        else if (t->state == T_COUNT && !after(p, now))
+            t->left = s == 1 ? (uint16_t)(now - p) : 0;     /* too late; pulses since then */
+        else if (t->state == T_COUNT && s)
+            left[i] = (p - pulse(x, s, now + 1)) / s + 1;
+        else if (t->state == T_COUNT && ((audctl ^ x->audctl) & (i == 1 ? 0x10 : 0x08)))
+            left[i] = 1;                /* parted before the low half's pulse came */
     }
+    x->changed = now;
     if (!(x->skctl & 3) && (skctl & 3)) {
         x->base28 = now + FIRST28 - 28;
         x->base114 = now + FIRST114 - 114;
@@ -216,8 +219,6 @@ void ptim_write(struct pokeytim *x, int reg, uint8_t v, uint32_t now)
                 load(x, i, now + 3, now);
         break;
     case 15:
-        if ((v ^ x->skctl) & 8)
-            x->resync = now;
         if (v != x->skctl)
             set_clocks(x, x->audctl, v, now);
         break;
@@ -239,10 +240,16 @@ void ptim_hold(struct pokeytim *x, int on, uint32_t now)
 int ptim_next(const struct pokeytim *x, int i, uint32_t *when)
 {
     const struct ptimer *t = &x->t[i];
-    unsigned more = 0;
+    uint32_t more = 0;                  /* how much later than t->when */
     if (t->state == T_WAIT && joined_high(x, i)) {
-        more = (t->left - 1) * 256u * x->step[i - 1] + 3;
+        unsigned rounds = t->left, s = x->step[i - 1];
         t--;                            /* the low half decides */
+        more = 3;
+        if (t->state == T_COUNT && rounds > 1 && s) {
+            more += (rounds - 1) * 256u * s;
+            if (!after(t->when - 2, x->changed))    /* it goes round on the old clock, */
+                more += pulse(x, s, x->changed + 1) + (255u - t->left) * s + 2 - 256u * s - t->when;
+        }                               /* and then counts on the new one */
     }
     if (t->state < T_COUNT)
         return 0;
@@ -254,6 +261,7 @@ void ptim_reset(struct pokeytim *x, uint32_t now)
 {
     x->audctl = x->skctl = 0;
     x->base28 = x->base114 = x->resync = now;
+    x->changed = now - AGE;
     set_steps(x);
     set_follow(x);
     for (int i = 0; i < 4; i++) {

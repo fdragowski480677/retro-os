@@ -267,53 +267,11 @@ void mach_wait_write(void)
         taken = next_cycle();
 }
 
-/* ---- keyboard: a small queue, so interrupt handlers never touch the
- * emulated chips; keys reach the 6502 one per frame ------------------------- */
+/* ---- keyboard: POKEY has the queue -------------------------------------------- */
 
-static volatile uint8_t keyq[16];
-static volatile unsigned keyq_head, keyq_tail;
-static volatile int break_pending;
-
-void machine_key(int code)
-{
-    unsigned next = (keyq_head + 1) % 16;
-    if (next != keyq_tail) {
-        keyq[keyq_head] = (uint8_t)code;
-        keyq_head = next;
-    }
-}
-
-void machine_break(void)
-{
-    break_pending = 1;
-}
-
-int machine_key_pending(void)
-{
-    return keyq_head != keyq_tail || break_pending;
-}
-
-static int take_key(void)
-{
-    if (keyq_head == keyq_tail)
-        return -1;
-    int k = keyq[keyq_tail];
-    keyq_tail = (keyq_tail + 1) % 16;
-    return k;
-}
-
-/* start of a frame: hand one key (or BREAK) to POKEY */
-static void deliver_input(void)
-{
-    pokey_frame();
-    if (break_pending) {
-        break_pending = 0;
-        pokey_break();
-    }
-    int k = take_key();
-    if (k >= 0)
-        pokey_key(k);
-}
+void machine_key(int code)     { pokey_key(code); }
+void machine_break(void)       { pokey_break(); }
+int  machine_key_pending(void) { return pokey_key_pending(); }
 
 /* ---- frames ----------------------------------------------------------------- */
 
@@ -351,7 +309,7 @@ static void frame_end(void)
     int r = kbd_take_reset();
     if (r)
         klongjmp(top, r == 1 ? TOP_WARM : TOP_POWER);
-    deliver_input();
+    pokey_frame();
 }
 
 static void step(void)
@@ -464,8 +422,6 @@ int machine_run(const char *name, const uint8_t *data, uint32_t len)
     machine_active = 1;
     running = 1;
     exit_reason = MACHINE_EXIT;
-    keyq_head = keyq_tail = 0;
-    break_pending = 0;
     parked = 0;
     depth = 0;
     cart_remove();
