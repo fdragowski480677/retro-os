@@ -331,14 +331,16 @@ static void wait_frame(void)
 #ifdef HOST_SIM
     sim_machine_frame();
 #else
-    static uint32_t next, part;             /* milliseconds, and hundredths of one */
-    uint32_t now = timer_ticks();
-    if ((int32_t)(now - next) > 100 || (int32_t)(next - now) > 100)
+    /* a frame is 312 (NTSC 262) lines of 114 cycles at 1773447 (1789773)
+     * Hz: 20055.9 (16688.2) microseconds; the remainder is carried on */
+    static uint32_t next, rem;
+    uint32_t now = timer_us(), hz = ntsc ? 1789773 : 1773447;
+    if ((int32_t)(now - next) > 100000 || (int32_t)(next - now) > 100000)
         next = now;                         /* far off: don't try to catch up */
-    part += ntsc ? 1669 : 2000;
-    next += part / 100;
-    part %= 100;
-    while ((int32_t)(timer_ticks() - next) < 0)
+    uint64_t t = (uint64_t)(ntsc ? 262 * 114 : 312 * 114) * 1000000u + rem;
+    next += (uint32_t)(t / hz);
+    rem = (uint32_t)(t % hz);
+    while ((int32_t)(timer_us() - next) < 0)
         cpu_sti_hlt();
 #endif
 }

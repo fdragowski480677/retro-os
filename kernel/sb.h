@@ -2,7 +2,7 @@
 #ifndef SB_H
 #define SB_H
 
-void sb_init(void);             /* look for a card; if found, sound goes there */
+int  sb_init(void);             /* look for a card: 1 if one plays now */
 void sb_tick(void);             /* from the timer IRQ: keep the DMA buffer filled */
 
 #endif

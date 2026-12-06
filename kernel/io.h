@@ -28,6 +28,38 @@ static inline uint8_t inb(uint16_t port)
     return value;
 }
 
+static inline void outw(uint16_t port, uint16_t value)
+{
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint16_t inw(uint16_t port)
+{
+    uint16_t value;
+    __asm__ volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+static inline void outl(uint16_t port, uint32_t value)
+{
+    __asm__ volatile ("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint32_t inl(uint16_t port)
+{
+    uint32_t value;
+    __asm__ volatile ("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+/* Memory-mapped registers (PCI devices): volatile, so every access happens. */
+static inline uint8_t  mmio_r8(uintptr_t a)  { return *(volatile uint8_t *)a; }
+static inline uint16_t mmio_r16(uintptr_t a) { return *(volatile uint16_t *)a; }
+static inline uint32_t mmio_r32(uintptr_t a) { return *(volatile uint32_t *)a; }
+static inline void mmio_w8(uintptr_t a, uint8_t v)   { *(volatile uint8_t *)a = v; }
+static inline void mmio_w16(uintptr_t a, uint16_t v) { *(volatile uint16_t *)a = v; }
+static inline void mmio_w32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
+
 /* A write to unused port 0x80 takes ~1us: a tiny delay for slow chips. */
 static inline void io_wait(void) { outb(0x80, 0); }
 

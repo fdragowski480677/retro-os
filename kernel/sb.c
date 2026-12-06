@@ -65,7 +65,7 @@ static uint32_t dma_pos(void)
     return (RING - 1 - (a & 0xFFFF)) & (RING - 1);
 }
 
-void sb_init(void)
+int sb_init(void)
 {
     static const uint16_t ports[] = { 0x220, 0x240, 0x260, 0x280 };
     static const uint8_t page_port[4] = { 0x87, 0x83, 0x81, 0x82 };
@@ -73,12 +73,12 @@ void sb_init(void)
         if (dsp_reset(ports[i]))
             base = ports[i];
     if (!base)
-        return;
+        return 0;
     dsp_write(0xE1);                            /* DSP version */
     int major = dsp_read();
     dsp_read();
     if (major < 2)                              /* no auto-init DMA */
-        return;
+        return 0;
     if (major >= 4) {                           /* SB16: which DMA channel? */
         outb(base + 4, 0x81);
         uint8_t m = inb(base + 5);
@@ -114,6 +114,7 @@ void sb_init(void)
     wr = LEAD;
     sound_use_pcm();
     present = 1;
+    return 1;
 }
 
 void sb_tick(void)

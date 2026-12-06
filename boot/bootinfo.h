@@ -6,6 +6,10 @@
 #define BOOTINFO_ADDR 0x500   /* free low memory just above the BIOS data area */
 #define VBEINFO_ADDR  0x600   /* 256-byte buffer for the VESA mode information */
 
+/* The kernel's zero-initialised data starts at 16 MiB (kernel/linker.ld):
+ * below this much RAM entry.S shows a message instead of crashing. */
+#define MIN_RAM_MB    20
+
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 struct bootinfo {

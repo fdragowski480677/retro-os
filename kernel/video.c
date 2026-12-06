@@ -2,6 +2,10 @@
 #include "io.h"
 #include "bootinfo.h"
 
+#ifndef HOST_SIM
+extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
+#endif
+
 #ifdef HOST_SIM
 #define SIM_W 800
 #define SIM_H 600
@@ -185,3 +189,98 @@ void video_machine_end(void)
     irq_restore(flags);
     m_border = -1;
 }
+
+#ifndef HOST_SIM
+/* ---- messages that must get through ----------------------------------------
+ * Drawn straight into the frame buffer in two colours of their own, without
+ * ANTIC (which may be what broke) and without memory that starts out as
+ * zeros (it may not be there yet), from what the boot sector found out. */
+
+struct surface {
+    uint8_t *p;
+    int pitch, w, h;
+};
+
+static struct surface boot_surface(void)
+{
+    struct surface s = { (uint8_t *)0xA0000, 320, 320, 200 };
+    if (bootinfo.fb_addr) {
+        s.p = (uint8_t *)bootinfo.fb_addr;
+        s.pitch = bootinfo.fb_pitch;
+        s.w = bootinfo.fb_width;
+        s.h = bootinfo.fb_height;
+    }
+    return s;
+}
+
+static uint8_t internal_code(char c)        /* ASCII -> the font's order */
+{
+    uint8_t b = (uint8_t)c & 0x7F;
+    return b < 32 ? b + 64 : b < 96 ? b - 32 : b;
+}
+
+static void __attribute__((noreturn)) stop_with(const char *text)
+{
+    static const uint8_t red[3] = { 160, 24, 24 }, white[3] = { 255, 255, 255 };
+    struct surface s = boot_surface();
+    dac_set(254, red);
+    dac_set(255, white);
+    for (int y = 0; y < s.h; y++)
+        for (int x = 0; x < s.w; x++)
+            s.p[y * s.pitch + x] = 254;
+    int k = s.w >= 640 ? 2 : 1, x0 = 16 * k, x = x0, y = 16 * k;
+    for (; *text; text++) {
+        if (*text == '\n' || x + 8 * k > s.w) {
+            x = x0;
+            y += 10 * k;
+            if (*text == '\n')
+                continue;
+        }
+        const uint8_t *g = &font8x8[internal_code(*text) * 8];
+        for (int r = 0; r < 8 * k && y + r < s.h; r++)
+            for (int c = 0; c < 8 * k; c++)
+                if (g[r / k] & (0x80 >> (c / k)))
+                    s.p[(y + r) * s.pitch + x + c] = 255;
+        x += 8 * k;
+    }
+    for (;;)
+        __asm__ volatile ("cli; hlt");
+}
+
+static char *put_text(char *at, const char *t)
+{
+    while (*t)
+        *at++ = *t++;
+    return at;
+}
+
+static char *put_num(char *at, uint32_t v)
+{
+    char d[10];
+    int n = 0;
+    do d[n++] = (char)('0' + v % 10); while (v /= 10);
+    while (n)
+        *at++ = d[--n];
+    return at;
+}
+
+/* entry.S, when the RAM ends below MIN_RAM_MB: say so and stop */
+void video_low_memory(void)
+{
+    char text[160], *p = text;
+    uint32_t mb = bootinfo.ext_64k_16m ? 16 + bootinfo.ext_64k_16m / 16
+                                       : 1 + bootinfo.ext_kb_1m_16m / 1024;
+    p = put_text(p, "NOT ENOUGH MEMORY\n\nRETRO OS NEEDS ");
+    p = put_num(p, MIN_RAM_MB);
+    p = put_text(p, " MB OF RAM.\nTHIS COMPUTER HAS ");
+    p = put_num(p, mb);
+    p = put_text(p, " MB.");
+    *p = 0;
+    stop_with(text);
+}
+
+void video_panic(const char *text)
+{
+    stop_with(text);
+}
+#endif

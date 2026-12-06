@@ -83,6 +83,7 @@ static uint32_t fake_ms;
 static unsigned long statements;
 
 uint32_t timer_ticks(void) { return fake_ms; }
+uint32_t timer_us(void) { return fake_ms * 1000u; }
 void kbd_update_leds(void) {}
 
 /* ---- sound: 1/50 s of samples per frame, into $RETRO_WAV ----------------- */

@@ -8,6 +8,7 @@
 #   make sim        build the host simulator (no QEMU needed)
 #   make shots      render screenshots of a few demo sessions into build/
 #   make test       floating point, BASIC, 6502 machine and sound tests
+#   make qemu-test  the real kernel on QEMU's PC hardware (tools/qemu_matrix.py)
 #   make cputest    the 6502 functional test (needs build/ext/6502_functional_test.bin)
 #   make clean
 
@@ -34,9 +35,10 @@ KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
               $(patsubst $(BUILD)/gen/%.c,$(BUILD)/kernel/gen_%.o,$(GEN_C))
 
 # The simulator runs everything except the code that talks to real hardware.
-SIM_SRC := host/sim.c $(filter-out kernel/kmain.c kernel/idt.c kernel/timer.c kernel/sb.c,$(KERNEL_C)) $(GEN_C)
+HW_C    := kernel/kmain.c kernel/idt.c kernel/timer.c kernel/audio.c kernel/sb.c
+SIM_SRC := host/sim.c $(filter-out $(HW_C),$(KERNEL_C)) $(GEN_C)
 
-.PHONY: all run run-sound debug sim sim-asan shots test fptest cputest clean
+.PHONY: all run run-sound debug sim sim-asan shots test qemu-test fptest cputest clean
 all: $(BUILD)/os.img
 
 # ---- generated sources ----------------------------------------------------
@@ -159,6 +161,9 @@ test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/cyctest $(BUILD)/co
 	sh host/test.sh $(BUILD)/sim
 	sh host/mtest.sh $(BUILD)/sim
 	sh host/stest.sh $(BUILD)/sim
+
+qemu-test: $(BUILD)/os.img
+	$(PYTHON) tools/qemu_matrix.py
 
 clean:
 	rm -rf $(BUILD)

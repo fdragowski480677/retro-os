@@ -6,9 +6,7 @@
 #include "idt.h"
 #include "io.h"
 #include "lib.h"
-#include "atari.h"
-#include "display.h"
-#include "editor.h"
+#include "video.h"
 
 struct idt_entry {
     uint16_t offset_low;
@@ -52,7 +50,7 @@ static void pic_remap(void)
     outb(PIC2_DATA, 2);    io_wait();
     outb(PIC1_DATA, 0x01); io_wait();   /* ICW4: 8086 mode            */
     outb(PIC2_DATA, 0x01); io_wait();
-    outb(PIC1_DATA, 0xFC);              /* unmask IRQ0 (timer), IRQ1 (keyboard) */
+    outb(PIC1_DATA, 0xFF);              /* all masked: irq_install() unmasks */
     outb(PIC2_DATA, 0xFF);
 }
 
@@ -67,7 +65,28 @@ void idt_init(void)
 
 void irq_install(int irq, irq_handler_t handler)
 {
+    uint16_t port = irq < 8 ? PIC1_DATA : PIC2_DATA;
+    uint8_t bit = (uint8_t)(1 << (irq & 7));
+    uint32_t flags = irq_save();
     irq_handlers[irq] = handler;
+    outb(port, handler ? inb(port) & (uint8_t)~bit : inb(port) | bit);
+    if (irq >= 8 && handler)
+        outb(PIC1_DATA, inb(PIC1_DATA) & (uint8_t)~4);    /* the slave's line */
+    irq_restore(flags);
+}
+
+/* The PIC raises IRQ 7 (or 15) when an interrupt went away before the CPU
+ * asked which one it was. Its in-service register tells a real one apart.
+ * A false IRQ 15 still needs the master's acknowledgement for line 2. */
+static int spurious(int irq)
+{
+    uint16_t cmd = irq == 7 ? PIC1_CMD : PIC2_CMD;
+    outb(cmd, 0x0B);                    /* OCW3: read the in-service register */
+    if (inb(cmd) & 0x80)
+        return 0;
+    if (irq == 15)
+        outb(PIC1_CMD, PIC_EOI);
+    return 1;
 }
 
 static const char *const exception_names[32] = {
@@ -80,32 +99,28 @@ static const char *const exception_names[32] = {
     "RESERVED",
 };
 
-/* A CPU exception in the kernel is fatal: paint the screen red and stop. */
-static void say(const char *t)
+/* A CPU exception in the kernel is fatal: say which, and stop. */
+static char *append(char *at, const char *t)
 {
-    for (; *t; t++)
-        e_put(*t == '\n' ? A_EOL : (uint8_t)*t);
+    while (*t)
+        *at++ = *t++;
+    return at;
 }
 
 static void __attribute__((noreturn)) panic(struct regs *r)
 {
-    char buf[12];
-    vmem[COLOR1] = 0x0E;
-    vmem[COLOR2] = 0x34;
-    vmem[COLOR4] = 0x34;
-    vmem[CRSINH] = 1;
-    display_colors();
-    say("\n\nSYSTEM ERROR ");
-    say(fmt_int(buf, (int32_t)r->int_no));
-    say(": ");
-    say(exception_names[r->int_no & 31]);
-    say("\nEIP=$");
-    say(fmt_hex(buf, r->eip, 8));
-    say(" ERR=$");
-    say(fmt_hex(buf, r->err_code, 4));
-    say("\n\nSYSTEM HALTED - PRESS RESET\n");
-    for (;;)
-        __asm__ volatile ("cli; hlt");
+    char text[256], buf[12], *p = text;
+    p = append(p, "SYSTEM ERROR ");
+    p = append(p, fmt_int(buf, (int32_t)r->int_no));
+    p = append(p, ": ");
+    p = append(p, exception_names[r->int_no & 31]);
+    p = append(p, "\n\nEIP $");
+    p = append(p, fmt_hex(buf, r->eip, 8));
+    p = append(p, "  ERROR CODE $");
+    p = append(p, fmt_hex(buf, r->err_code, 4));
+    p = append(p, "\n\nTHE COMPUTER HAS STOPPED.\nRESTART IT WITH ITS RESET BUTTON.");
+    *p = 0;
+    video_panic(text);
 }
 
 /* Called from isr.S for every interrupt. */
@@ -115,6 +130,8 @@ void isr_handler(struct regs *r)
         panic(r);
 
     int irq = (int)r->int_no - 32;
+    if ((irq == 7 || irq == 15) && spurious(irq))
+        return;
     if (irq_handlers[irq])
         irq_handlers[irq](r);
     if (irq >= 8)

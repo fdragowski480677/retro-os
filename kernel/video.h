@@ -44,4 +44,9 @@ void video_machine_line(int y, const uint8_t *px);         /* MACH_PIC_W pixels 
 void video_machine_border(uint8_t color);                  /* outside the picture */
 void video_machine_end(void);                              /* back to BASIC's colours */
 
+/* Fatal: white text on red, straight into the frame buffer; never returns.
+ * video_low_memory() is entry.S's, before memory is cleared. */
+void video_panic(const char *text) __attribute__((noreturn));
+void video_low_memory(void) __attribute__((noreturn));
+
 #endif
