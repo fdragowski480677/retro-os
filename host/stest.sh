@@ -5,7 +5,8 @@ SIM=${1:-build/sim}
 D=build/mt
 mkdir -p $D
 python3 tools/asm6502.py host/m/sound.asm -o $D/SOUND.XEX || exit 1
-python3 tools/mkpack.py -o $D/sound.pak $D/SOUND.XEX >/dev/null || exit 1
+python3 tools/asm6502.py host/m/speaker.asm -o $D/SPEAKER.XEX || exit 1
+python3 tools/mkpack.py -o $D/sound.pak $D/SOUND.XEX $D/SPEAKER.XEX >/dev/null || exit 1
 exec python3 - "$SIM" $D <<'PY'
 import os, subprocess, sys, wave
 sim, d = sys.argv[1:]
@@ -36,6 +37,7 @@ s = rec('DOS{RET}A{WAIT 120}', f'{d}/sound.pak'); check('6502, second tone', hz(
 win = [hz(s[i:i+2205]) for i in range(0, len(s)-2205, 2205)]
 check('6502, first tone lasts 1 s (windows x 4)', 4*sum(abs(h-260) < 25 for h in win), 40)
 s = rec('DOS{RET}A{WAIT 60}{COLD}{WAIT 100}', f'{d}/sound.pak'); check('leaving the program silences', hz(s[-22050:]), 0)
+s = rec('DOS{RET}B{WAIT 100}', f'{d}/sound.pak'); check('console speaker', hz(s[-22050:]), 486)
 print(f'sound: {n-bad} passed, {bad} failed')
 sys.exit(bad != 0)
 PY
