@@ -9,21 +9,6 @@
 
 /* ---- samples ---------------------------------------------------------------- */
 
-/* Mono samples at 44100 Hz, 16 bits: what sound.c will make. Until it does,
- * this makes them from its 8-bit, 22050 Hz output. */
-__attribute__((weak)) void sound_pull16(int16_t *out, int n)
-{
-    uint8_t b[128];
-    while (n > 0) {
-        int k = n < 256 ? n : 256;
-        sound_pull(b, (k + 1) / 2);
-        for (int i = 0; i < k; i++)
-            out[i] = (int16_t)((b[i / 2] - 128) << 8);
-        out += k;
-        n -= k;
-    }
-}
-
 /* n stereo frames at rate Hz. 44100: every sample twice. Another rate
  * (48000): the nearest two samples mixed by their distance, which is
  * clean enough for a machine whose sound comes from square waves. */
