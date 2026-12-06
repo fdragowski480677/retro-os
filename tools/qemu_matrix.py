@@ -10,7 +10,7 @@ memory, the frame counter against the host's clock, the colours of a
 screenshot, the pitch of what the sound card played. Without NAMEs it runs
 every test; -k keeps the screenshots and recordings in build/qm/.
 """
-import argparse, os, re, socket, struct, subprocess, sys, tempfile, threading, time, wave
+import argparse, os, re, socket, struct, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, 'build')
@@ -52,8 +52,6 @@ class Qemu:
         mon = os.path.join(self.tmp, 'mon')
         cmd = ['qemu-system-i386', '-drive', f'format=raw,file={img},snapshot=on',
                '-display', 'none', '-monitor', f'unix:{mon},server,nowait', '-no-reboot']
-        if wav:
-            cmd += ['-audiodev', f'wav,id=snd,path={wav}']
         self.proc = subprocess.Popen(cmd + list(args), stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
         for _ in range(200):
@@ -267,7 +265,111 @@ def t_panic(r, keep):
         q.close()
 
 
-TESTS = [t_boot, t_speed_pit, t_speed_tsc, t_low_memory, t_panic]
+def analyse(path):
+    """windows of 0.25 s of a recording: (loudness, rising crossings a second)"""
+    # QEMU leaves the sizes in the header at 0 when it is stopped: read the
+    # format from it, and the samples from the end of the header to the end
+    data = open(path, 'rb').read()
+    if data[:4] != b'RIFF' or data[8:16] != b'WAVEfmt ':
+        raise RuntimeError('not a WAVE file')
+    ch, rate, width = struct.unpack('<H I 6x H', data[22:36])
+    width //= 8
+    raw = data[44:]
+    raw = raw[:len(raw) // 2 * 2]
+    if width != 2:
+        raise RuntimeError(f'unexpected sample width {width}')
+    if not raw:
+        raise RuntimeError('the recording is empty: the card played nothing')
+    s = struct.unpack(f'<{len(raw) // 2}h', raw)
+    mono = [sum(s[i:i + ch]) // ch for i in range(0, len(s) - ch + 1, ch)]
+    win, out = rate // 4, []
+    for a in range(0, len(mono) - win + 1, win):
+        part = mono[a:a + win]
+        loud = max(part) - min(part)
+        mid, up, n = (max(part) + min(part)) // 2, False, 0
+        for v in part:
+            if not up and v > mid + loud // 4:
+                up, n = True, n + 1
+            elif up and v < mid - loud // 4:
+                up = False
+        out.append((loud, n * 4))
+    return out
+
+
+def sound(r, keep, name, devices, machine_args=()):
+    """BASIC plays 260 Hz for 8 s, then END: pitch, no gaps, silence"""
+    vmem = symbol('vmem')
+    wav = os.path.join(OUT, f'{name}.wav')
+    q = Qemu(os.path.join(BUILD, 'os.img'), ['-m', '64'] + list(machine_args) + list(devices), wav=wav)
+    try:
+        time.sleep(6)
+        q.type('SOUND 0,121,10,8\n')
+        time.sleep(8)
+        q.type('END\n')
+        time.sleep(3)
+    finally:
+        q.close()
+    try:
+        win = analyse(wav)
+    except Exception as e:
+        r.check('recording', False, repr(e))
+        return
+    # Typing makes key clicks, which are loud too: the tone is what has the
+    # right pitch. It must run on without a gap, and END must stop it.
+    tone = [i for i, (l, hz) in enumerate(win) if l > 4000 and abs(hz - 260) <= 8]
+    r.check('there is a 260 Hz tone', len(tone) >= 20, f'{len(tone)} of {len(win)} windows of 0.25 s')
+    if len(tone) < 20:
+        r.check('pitches heard', False, str([hz for l, hz in win if l > 4000][:12]))
+        return
+    # runs of windows with the right pitch; typing END clicks into the end
+    runs, start = [], tone[0]
+    for prev, i in zip(tone, tone[1:] + [None]):
+        if i != prev + 1:
+            runs.append((start, prev))
+            start = i
+    best = max(runs, key=lambda x: x[1] - x[0])
+    length = best[1] - best[0] + 1
+    r.check('one tone, no gaps', length >= 24 and sum(b - a + 1 for a, b in runs) - length <= 2,
+            f'runs of windows {runs}')
+    r.check('it lasts about 7 s', 24 <= length <= 40, f'{length / 4:.2f} s')
+    tail = win[-4:]
+    r.check('END silences it', all(l <= 4000 for l, _ in tail), f'last second: {[l for l, _ in tail]}')
+    if not keep:
+        os.remove(wav)
+
+
+def t_sound_hda(r, keep):
+    """Intel HD Audio plays BASIC's SOUND"""
+    sound(r, keep, 'hda', ['-audiodev', 'wav,id=snd,path=' + os.path.join(OUT, 'hda.wav'),
+                           '-device', 'intel-hda', '-device', 'hda-duplex,audiodev=snd'])
+
+
+def t_sound_hda_ich9(r, keep):
+    """HD Audio, ICH9 controller with an output-only codec"""
+    sound(r, keep, 'hda9', ['-audiodev', 'wav,id=snd,path=' + os.path.join(OUT, 'hda9.wav'),
+                            '-device', 'ich9-intel-hda', '-device', 'hda-output,audiodev=snd'])
+
+
+def t_sound_ac97(r, keep):
+    """AC'97 plays BASIC's SOUND"""
+    sound(r, keep, 'ac97', ['-audiodev', 'wav,id=snd,path=' + os.path.join(OUT, 'ac97.wav'),
+                            '-device', 'AC97,audiodev=snd'])
+
+
+def t_sound_sb16(r, keep):
+    """Sound Blaster 16 plays BASIC's SOUND (16-bit stereo)"""
+    sound(r, keep, 'sb16', ['-audiodev', 'wav,id=snd,path=' + os.path.join(OUT, 'sb16.wav'),
+                            '-device', 'sb16,audiodev=snd'])
+
+
+def t_sound_sb8(r, keep):
+    """a Sound Blaster 2.0 plays BASIC's SOUND (8-bit mono)"""
+    sound(r, keep, 'sb8', ['-audiodev', 'wav,id=snd,path=' + os.path.join(OUT, 'sb8.wav'),
+                           '-device', 'sb16,audiodev=snd,version=0x0201'])
+
+
+TESTS = [t_boot, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
+         t_sound_hda, t_sound_hda_ich9, t_sound_ac97, t_sound_sb16, t_sound_sb8]
 
 
 def main():

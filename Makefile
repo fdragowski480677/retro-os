@@ -35,7 +35,8 @@ KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
               $(patsubst $(BUILD)/gen/%.c,$(BUILD)/kernel/gen_%.o,$(GEN_C))
 
 # The simulator runs everything except the code that talks to real hardware.
-HW_C    := kernel/kmain.c kernel/idt.c kernel/timer.c kernel/audio.c kernel/sb.c
+HW_C    := kernel/kmain.c kernel/idt.c kernel/timer.c kernel/pci.c kernel/audio.c \
+           kernel/hda.c kernel/ac97.c kernel/sb.c
 SIM_SRC := host/sim.c $(filter-out $(HW_C),$(KERNEL_C)) $(GEN_C)
 
 .PHONY: all run run-sound debug sim sim-asan shots test qemu-test fptest cputest clean
