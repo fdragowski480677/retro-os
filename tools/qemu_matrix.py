@@ -368,7 +368,112 @@ def t_sound_sb8(r, keep):
                            '-device', 'sb16,audiodev=snd,version=0x0201'])
 
 
-TESTS = [t_boot, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
+def keys_program(tag, src='pads.asm', name='PADS.XEX'):
+    files = []
+    assemble(src, name, files)
+    return make_image(files, tag)
+
+
+def t_joysticks(r, keep):
+    """keypad joystick, arrow keys, second joystick on WASD with Scroll Lock"""
+    vmem = symbol('vmem')
+    q = Qemu(keys_program('pads'), ['-m', '64'])
+    try:
+        time.sleep(6)
+        q.type('DOS\n')
+        time.sleep(2)
+        q.type('a')
+        time.sleep(3)
+
+        def seen(keys, text):
+            """hold keys for a moment; the program prints each change"""
+            q.cmd(f'sendkey {keys} 600')
+            time.sleep(1.4)
+            shown = q.screen_text(vmem)
+            ok = text in shown
+            r.check(f'{keys}: {text}', ok, '' if ok else shown.replace('\n', '|')[-90:])
+            return shown
+
+        seen('kp_8', 'S0 0E')
+        seen('kp_2', 'S0 0D')
+        seen('kp_4', 'S0 0B')
+        seen('kp_6', 'S0 07')
+        seen('kp_7', 'S0 0A')               # up + left
+        seen('kp_3', 'S0 05')               # down + right
+        seen('up', 'S0 0E')                 # the arrow keys too
+        seen('kp_0', 'T0 00')
+        seen('kp_enter', 'T0 00')
+        seen('alt', 'T0 00')
+        before = q.screen_text(vmem)
+        q.cmd('sendkey w 600')
+        time.sleep(1.2)
+        r.check('W does nothing before Scroll Lock', 'S1 0E' not in q.screen_text(vmem))
+        q.cmd('sendkey scroll_lock 100')
+        time.sleep(0.5)
+        seen('w', 'S1 0E')
+        seen('s', 'S1 0D')
+        seen('a', 'S1 0B')
+        seen('d', 'S1 07')
+        seen('shift', 'T1 00')
+        q.cmd('sendkey scroll_lock 100')
+        time.sleep(0.5)
+        q.cmd('sendkey w 600')
+        time.sleep(1.2)
+        shown = q.screen_text(vmem)
+        r.check('W does nothing after Scroll Lock again', shown.count('S1 0E') <= 1, shown.replace('\n', '|')[-60:])
+        if keep:
+            q.shot(os.path.join(OUT, 'joysticks.png'))
+    finally:
+        q.close()
+
+
+def t_pause_turbo_menu(r, keep):
+    """F9 stops the machine, F10 makes it faster while held, F12 asks for the menu"""
+    vmem, menu = symbol('vmem'), symbol('menu_request')
+    q = Qemu(keys_program('clk', 'clock.asm', 'CLOCK.XEX'), ['-m', '64'])
+    try:
+        time.sleep(6)
+        q.type('DOS\n')
+        time.sleep(2)
+        q.type('a')
+        time.sleep(3)
+
+        def frames():
+            b = q.mem(vmem + 0x12, 3)
+            return b[0] << 16 | b[1] << 8 | b[2]
+
+        normal = frame_rates(q, vmem, 1, 3)[0]
+        r.check('normal speed first', abs(normal - 49.86) < 1.5, f'{normal:.2f}')
+        q.cmd('sendkey f9 100')
+        time.sleep(1.0)
+        f1 = frames()
+        time.sleep(2.0)
+        f2 = frames()
+        r.check('F9: the clock stands still', f2 - f1 <= 1, f'{f2 - f1} frames in 2 s')
+        q.cmd('sendkey f9 100')
+        time.sleep(0.5)
+        f1 = frames()
+        time.sleep(2.0)
+        f2 = frames()
+        r.check('F9 again: it goes on', 90 <= f2 - f1 <= 110, f'{f2 - f1} frames in 2 s')
+        t1, f1 = time.monotonic(), frames()
+        q.cmd('sendkey f10 3500')
+        time.sleep(3.0)
+        t2, f2 = time.monotonic(), frames()
+        fast = (f2 - f1) / (t2 - t1)
+        r.check('F10 held: much faster', fast > 1.5 * normal, f'{fast:.0f} frames a second')
+        time.sleep(1.5)
+        slow = frame_rates(q, vmem, 1, 3)[0]
+        r.check('F10 released: normal again', abs(slow - 49.86) < 1.5, f'{slow:.2f}')
+        r.check('F12 not pressed yet', q.mem(menu, 1)[0] == 0)
+        q.cmd('sendkey f12 100')
+        time.sleep(0.5)
+        r.check('F12 sets the menu flag', q.mem(menu, 1)[0] == 1)
+    finally:
+        q.close()
+
+
+TESTS = [t_boot, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
          t_sound_hda, t_sound_hda_ich9, t_sound_ac97, t_sound_sb16, t_sound_sb8]
 
 

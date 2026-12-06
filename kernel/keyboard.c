@@ -63,6 +63,8 @@ static volatile uint8_t last_code = 0xFF;
 static volatile int consol_keys;            /* bit 0 START, 1 SELECT, 2 OPTION */
 static volatile int stick_bits;             /* bit 0 up, 1 down, 2 left, 3 right */
 static volatile int fire, key_down, reset_request;
+static volatile int pad_bits;               /* keypad joystick, same bits as stick_bits */
+static volatile int stick2_bits, stick2_fire;
 
 int kbd_code_for_char(uint8_t c)
 {
@@ -87,8 +89,11 @@ int kbd_key_down(void)  { return key_down; }
 
 int kbd_stick(void)
 {
-    return 15 & ~stick_bits;
+    return 15 & ~(stick_bits | pad_bits);
 }
+
+int kbd_stick2(void)    { return 15 & ~stick2_bits; }
+int kbd_trigger2(void)  { return stick2_fire; }
 
 const uint8_t *kbd_keydef(void)
 {
@@ -206,6 +211,10 @@ static const char shift_map[] =
     "ZXCVBNM<>?\0*\0 ";
 
 static int lshift, rshift, lctrl, rctrl, lalt, extended, pause_skip;
+static int stick2_on, paused, turbo, menu_request;
+static int kp0, kp_enter;                   /* the fire keys of the keypad */
+static unsigned pad_held;                   /* keypad keys down: bit n = scan code 0x47 + n */
+static unsigned edge_down;                  /* keys that act once per press */
 static uint8_t held_sc;                     /* scan code of the key pressed last, 0 = released */
 static int held_code = -1;                  /* ... and what it is on the Atari */
 
@@ -221,7 +230,7 @@ void kbd_update_leds(void)
     wait_input_empty();
     outb(KBD_DATA, 0xED);
     wait_input_empty();
-    outb(KBD_DATA, (vmem[SHFLOK] & 0x40) ? 4 : 0);
+    outb(KBD_DATA, (uint8_t)(((vmem[SHFLOK] & 0x40) ? 4 : 0) | (stick2_on ? 1 : 0)));
     irq_restore(flags);
 }
 
@@ -235,6 +244,28 @@ static int stick_bit(uint8_t sc)
     default:   return 0;
     }
 }
+
+/* The keypad as a joystick: for scan codes 0x47-0x53 (7 8 9 - 4 5 6 + 1 2 3 0 .)
+ * the directions it pushes, in stick_bits' bits */
+static const uint8_t pad_dirs[13] = { 1 | 4, 1, 1 | 8, 0, 4, 0, 8, 0, 2 | 4, 2, 2 | 8, 0, 0 };
+
+/* 1 on the press, not on the PC's repeats of it */
+static int press_edge(unsigned bit, int down)
+{
+    int was = edge_down & bit;
+    edge_down = down ? edge_down | bit : edge_down & ~bit;
+    return down && !was;
+}
+
+int kbd_take_menu(void)
+{
+    int m = menu_request;
+    menu_request = 0;
+    return m;
+}
+
+int kbd_paused(void) { return paused; }
+int kbd_turbo(void)  { return turbo; }
 
 static int translate(uint8_t sc, int shift, int ctrl)
 {
@@ -301,11 +332,46 @@ static void keyboard_irq(struct regs *r)
     switch (sc) {
     case 0x2A: if (!extended) lshift = down; goto done;
     case 0x36: rshift = down; goto done;
-    case 0x1D: if (extended) { rctrl = down; fire = rctrl || lalt; } else lctrl = down; goto done;
-    case 0x38: if (!extended) { lalt = down; fire = rctrl || lalt; } goto done;
+    case 0x1D: if (extended) rctrl = down; else lctrl = down; goto done;
+    case 0x38: if (!extended) lalt = down; goto done;
     case 0x3C: consol_keys = down ? consol_keys | 1 : consol_keys & ~1; goto done;
     case 0x3D: consol_keys = down ? consol_keys | 2 : consol_keys & ~2; goto done;
     case 0x3E: consol_keys = down ? consol_keys | 4 : consol_keys & ~4; goto done;
+    case 0x43:                              /* F9 */
+        if (press_edge(1, down))
+            paused = !paused;
+        goto done;
+    case 0x44: turbo = down; goto done;     /* F10 */
+    case 0x58:                              /* F12 */
+        if (press_edge(2, down))
+            menu_request = 1;
+        goto done;
+    case 0x46:                              /* Scroll Lock: the second joystick */
+        if (!extended && press_edge(4, down)) {
+            stick2_on = !stick2_on;
+            stick2_bits = 0;
+            kbd_update_leds();
+        }
+        goto done;
+    }
+    if (stick2_on && !extended) {           /* W A S D */
+        int b = sc == 0x11 ? 1 : sc == 0x1F ? 2 : sc == 0x1E ? 4 : sc == 0x20 ? 8 : 0;
+        if (b) {
+            stick2_bits = down ? stick2_bits | b : stick2_bits & ~b;
+            goto done;
+        }
+    }
+    if (!extended && sc >= 0x47 && sc <= 0x53 && sc != 0x4A && sc != 0x4E) {
+        if (sc == 0x52)                     /* keypad 0 */
+            kp0 = down;
+        else
+            pad_held = down ? pad_held | 1u << (sc - 0x47) : pad_held & ~(1u << (sc - 0x47));
+        goto done;
+    }
+    if (extended && sc == 0x1C) {           /* keypad Enter fires; it is Return in BASIC */
+        kp_enter = down;
+        if (machine_active)
+            goto done;
     }
     if (stick_bit(sc))
         stick_bits = down ? stick_bits | stick_bit(sc) : stick_bits & ~stick_bit(sc);
@@ -320,8 +386,10 @@ static void keyboard_irq(struct regs *r)
     if (down && !(repeat && machine_active)) {
         int shift = lshift || rshift, ctrl = lctrl || rctrl;
         held_code = -1;
-        if (sc == 0x3F)
+        if (sc == 0x3F) {
             reset_request = shift ? 2 : 1;                  /* F5 */
+            paused = 0;
+        }
         else if (sc == 0x40) {
             held_code = K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0);
             if (!machine_active)
@@ -336,17 +404,99 @@ static void keyboard_irq(struct regs *r)
     }
 done:
     extended = 0;
+    pad_bits = 0;
+    for (int n = 0; n < 13; n++)
+        if (pad_held & 1u << n)
+            pad_bits |= pad_dirs[n];
+    fire = rctrl || lalt || kp0 || kp_enter;
+    stick2_fire = stick2_on && lshift;
     if (held_code >= 0)                     /* POKEY sees the keys themselves */
         pokey_key_set(held_code & 0x3F, held_code & KEY_SHIFT, held_code & KEY_CTRL);
     else
         pokey_key_set(-1, lshift || rshift, lctrl || rctrl);
 }
 
+/* ---- the 8042 keyboard controller --------------------------------------------
+ * A BIOS usually leaves it ready, but not always (and USB "legacy"
+ * emulation is a controller too): set it up ourselves, waiting for the
+ * hardware only for as long as it can sensibly take. */
+
+static int wait_write(void)                 /* the controller can take a byte */
+{
+    for (int i = 0; i < 20000; i++) {
+        if (!(inb(KBD_STATUS) & 2))
+            return 1;
+        io_wait();
+    }
+    return 0;
+}
+
+static int wait_read(int ms)                /* a byte is waiting */
+{
+    for (int i = 0; i < ms * 1000; i++) {
+        if (inb(KBD_STATUS) & 1)
+            return 1;
+        io_wait();
+    }
+    return 0;
+}
+
+static void controller(uint8_t cmd)
+{
+    if (wait_write())
+        outb(KBD_STATUS, cmd);
+}
+
+static int to_keyboard(uint8_t b)           /* 1 if the keyboard acknowledged it */
+{
+    for (int tries = 0; tries < 3; tries++) {
+        if (!wait_write())
+            return 0;
+        outb(KBD_DATA, b);
+        if (!wait_read(50))
+            return 0;
+        uint8_t r = inb(KBD_DATA);
+        if (r == 0xFA)
+            return 1;
+        if (r != 0xFE)                      /* anything but "send it again" */
+            return 0;
+    }
+    return 0;
+}
+
+static void flush(void)
+{
+    for (int i = 0; i < 64 && (inb(KBD_STATUS) & 1); i++)
+        inb(KBD_DATA);
+}
+
+static void controller_init(void)
+{
+    controller(0xAD);                       /* keyboard and mouse off meanwhile */
+    controller(0xA7);
+    flush();
+    controller(0x20);                       /* read the configuration byte */
+    uint8_t cfg = 0x45;                     /* a plain one if it does not answer */
+    if (wait_read(50))
+        cfg = inb(KBD_DATA);
+    cfg = (uint8_t)((cfg | 0x41) & ~0x12);  /* IRQ 1 on, scan codes translated to
+                                               set 1, keyboard clock on, no mouse IRQ */
+    controller(0x60);
+    if (wait_write())
+        outb(KBD_DATA, cfg);
+    controller(0xAE);                       /* keyboard on */
+    if (to_keyboard(0xFF) && wait_read(500))/* reset: it says 0xAA when it has passed */
+        inb(KBD_DATA);
+    if (to_keyboard(0xF0))                  /* scan code set 2, which the controller translates */
+        to_keyboard(0x02);
+    to_keyboard(0xF4);                      /* send keys */
+    flush();
+}
+
 void kbd_init(void)
 {
     build_tables();
-    while (inb(KBD_STATUS) & 1)
-        inb(KBD_DATA);
+    controller_init();
     irq_install(1, keyboard_irq);
     kbd_update_leds();
 }
@@ -370,6 +520,9 @@ void kbd_idle(void)
 #else
 /* host simulator: input comes from host/sim.c */
 int kbd_shift(void) { return 0; }
+int kbd_take_menu(void) { return 0; }
+int kbd_paused(void) { return 0; }
+int kbd_turbo(void) { return 0; }
 void sim_kbd_init(void) { build_tables(); }
 void sim_set_consol(int bits) { consol_keys = bits; }
 void sim_set_stick(int bits, int trig) { stick_bits = bits; fire = trig; }

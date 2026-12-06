@@ -31,8 +31,6 @@ static uint8_t saved_ram[65536];
 void machine_set_ntsc(int on) { ntsc = on; }
 int  machine_ntsc(void)       { return ntsc; }
 
-__attribute__((weak)) int kbd_stick2(void)   { return 15; }
-__attribute__((weak)) int kbd_trigger2(void) { return 0; }
 
 /* ---- memory ----------------------------------------------------------------- */
 
@@ -288,9 +286,15 @@ static void wait_frame(void)
 #ifdef HOST_SIM
     sim_machine_frame();
 #else
+    static uint32_t next, rem;
+    while (kbd_paused())                    /* F9: stand still, until RESET or F9 */
+        cpu_sti_hlt();
+    if (kbd_turbo()) {                      /* F10: no waiting */
+        next = timer_us();
+        return;
+    }
     /* a frame is 312 (NTSC 262) lines of 114 cycles at 1773447 (1789773)
      * Hz: 20055.9 (16688.2) microseconds; the remainder is carried on */
-    static uint32_t next, rem;
     uint32_t now = timer_us(), hz = ntsc ? 1789773 : 1773447;
     if ((int32_t)(now - next) > 100000 || (int32_t)(next - now) > 100000)
         next = now;                         /* far off: don't try to catch up */

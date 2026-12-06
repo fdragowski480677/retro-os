@@ -8,6 +8,10 @@
  *   F2 START  F3 SELECT  F4 OPTION  F5 RESET (Shift+F5: power off/on)
  *   F6 HELP   F7 or Pause: BREAK    F1 or `: the Atari (inverse video) key
  *   arrows: cursor keys and joystick 0, Right Ctrl / Left Alt: fire
+ *   numeric keypad: joystick 0 (8 4 6 2 and the diagonals 7 9 1 3), keypad
+ *     0 and keypad Enter: fire
+ *   Scroll Lock: joystick 1 on W A S D, Left Shift fires (its LED is on)
+ *   F9 pause (again to go on), F10 faster while held, F12 the menu
  */
 #ifndef KEYBOARD_H
 #define KEYBOARD_H
@@ -27,6 +31,9 @@ int  kbd_shift(void);            /* a SHIFT key is held (SKSTAT) */
 void kbd_break(void);            /* the BREAK key was pressed */
 const uint8_t *kbd_keydef(void); /* the 192-byte key table (plain, SHIFT, CONTROL) */
 void kbd_idle(void);             /* wait for something to happen */
+int  kbd_take_menu(void);        /* F12 was pressed since the last call */
+int  kbd_paused(void);           /* F9 stopped the machine */
+int  kbd_turbo(void);            /* F10 is held: don't wait for the next frame */
 
 /* K: device. Returns 0, 128 (BREAK) or 136 (Ctrl+3, end of file). While
  * a 6502 program runs, it returns K_WOULD_BLOCK instead of waiting, so
