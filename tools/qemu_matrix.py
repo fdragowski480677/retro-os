@@ -32,12 +32,15 @@ def assemble(src, name, pack_files):
     pack_files.append(xex)
 
 
-def make_image(files, tag):
+def make_image(files, tag, boot_bpp=None):
     pak, img = os.path.join(OUT, tag + '.pak'), os.path.join(OUT, tag + '.img')
     subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mkpack.py'), '-o', pak] + files,
                    check=True, stdout=subprocess.DEVNULL)
+    env = dict(os.environ)
+    if boot_bpp:
+        env['BOOT_BPP'] = str(boot_bpp)
     subprocess.run(['sh', os.path.join(ROOT, 'tools/mkimage.sh'), os.path.join(BUILD, 'kernel.bin'),
-                    pak, img], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
+                    pak, img], check=True, stdout=subprocess.DEVNULL, cwd=ROOT, env=env)
     return img
 
 
@@ -476,11 +479,12 @@ def t_pause_turbo_menu(r, keep):
 
 
 BLK_CHECKS = ['the boot disk is found', 'sector 0 has the boot signature',
-              'sector 1 is the kernel in memory', 'a write is refused before blk_allow',
+              'the first kernel sector is the kernel in memory', 'a write is refused before blk_allow',
               '... and changed nothing', '64 sectors written and read back',
               '200 sectors (more than one command)', 'writes outside the range are refused',
               'a write that starts outside is refused', 'one read of 200 = two of 100',
-              'a read beyond the disk fails', 'LBA48 above 128 GiB']
+              'a read beyond the disk fails', 'LBA48 above 128 GiB',
+              'the disk pack is where the boot loader says']
 
 
 def blk_image():
@@ -545,7 +549,99 @@ def t_ata_lba48(r, keep):
         os.remove(big)
 
 
-TESTS = [t_boot, t_ata_plain, t_ata_decoy, t_ata_lba48, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
+def atari_rgb(color):
+    """what the palette generator makes of an Atari colour byte (0-255)"""
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import mkpalette
+    return mkpalette.atari_rgb(color >> 4, (color & 15) / 2.0)
+
+
+def share(pix, rgb, tolerance):
+    """the part of the screen within tolerance of a colour"""
+    return sum(s for s, c in colours(pix) if all(abs(a - b) <= tolerance for a, b in zip(c, rgb)))
+
+
+def video(r, keep, bpp, tolerance, expect_vga=False, label=None):
+    """BASIC and then a 6502 game, with the boot loader made to use one colour depth"""
+    label = label or f'{bpp} bits'
+    game = os.path.join(OUT, 'METEORS.XEX')
+    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/asm6502.py'),
+                    os.path.join(ROOT, 'samples/meteors.asm'), '-o', game], check=True)
+    img = make_image([game], f'video{bpp}', bpp)
+    q = Qemu(img, ['-m', '64'])
+    try:
+        time.sleep(6)
+        w, h, pix = q.shot(os.path.join(OUT, f'video-{bpp}-basic.png') if keep else None)
+        if expect_vga:
+            # (QEMU shows mode 13h's 320 x 200 doubled)
+            r.check(f'{label}: the VGA mode, 320 x 200', (w, h) in ((320, 200), (640, 400)), f'{w}x{h}')
+        else:
+            r.check(f'{label}: the picture fits three times over', w >= 1152 and h >= 720, f'{w}x{h}')
+        blue = share(pix, atari_rgb(0x94), tolerance)
+        r.check(f'{label}: BASIC is the right blue', blue > 0.3, f'{blue:.0%} within {tolerance}')
+        q.type('DOS\n')
+        time.sleep(2)
+        q.type('a')
+        time.sleep(3)
+        w, h, pix = q.shot(os.path.join(OUT, f'video-{bpp}-game.png') if keep else None)
+        ground = share(pix, atari_rgb(0xC4), tolerance)
+        r.check(f'{label}: the game\'s ground is the right green', ground > 0.004, f'{ground:.2%} within {tolerance}')
+        black = share(pix, (0, 0, 0), tolerance)
+        r.check(f'{label}: and its sky is black', black > 0.5, f'{black:.0%}')
+    finally:
+        q.close()
+
+
+def t_video_auto(r, keep):
+    """the best mode the card has: three times over, 8 bits"""
+    files = []
+    game = os.path.join(OUT, 'METEORS.XEX')
+    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/asm6502.py'),
+                    os.path.join(ROOT, 'samples/meteors.asm'), '-o', game], check=True)
+    img = make_image([game], 'videoauto')
+    q = Qemu(img, ['-m', '64'])
+    try:
+        time.sleep(6)
+        w, h, pix = q.shot(os.path.join(OUT, 'video-auto.png') if keep else None)
+        r.check('three times over: at least 1152 x 720', w >= 1152 and h >= 720, f'{w}x{h}')
+        r.check('the smallest such mode: 1152 x 864 on this card', (w, h) == (1152, 864), f'{w}x{h}')
+        blue = share(pix, atari_rgb(0x94), 4)
+        r.check('8 bits: the right blue (6 bits a colour)', blue > 0.3, f'{blue:.0%}')
+    finally:
+        q.close()
+
+
+def t_video_vga(r, keep):
+    """no VESA mode that will do: VGA mode 13h"""
+    video(r, keep, 7, 4, expect_vga=True, label='VGA fallback')
+
+
+def t_video_8(r, keep):
+    """forced to 8 bits a pixel"""
+    video(r, keep, 8, 4)               # the DAC has 6 bits a colour
+
+
+def t_video_15(r, keep):
+    """forced to 15 bits (5-5-5)"""
+    video(r, keep, 15, 12)
+
+
+def t_video_16(r, keep):
+    """forced to 16 bits (5-6-5)"""
+    video(r, keep, 16, 12)
+
+
+def t_video_24(r, keep):
+    """forced to 24 bits"""
+    video(r, keep, 24, 2)
+
+
+def t_video_32(r, keep):
+    """forced to 32 bits"""
+    video(r, keep, 32, 2)
+
+
+TESTS = [t_boot, t_video_auto, t_video_vga, t_video_8, t_video_15, t_video_16, t_video_24, t_video_32, t_ata_plain, t_ata_decoy, t_ata_lba48, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
          t_sound_hda, t_sound_hda_ich9, t_sound_ac97, t_sound_sb16, t_sound_sb8]
 
 

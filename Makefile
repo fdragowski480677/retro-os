@@ -100,7 +100,7 @@ $(BUILD)/games.pak: tools/mkpack.py $(SAMPLE_BINS) $(GAME_FILES)
 	$(PYTHON) tools/mkpack.py -o $@ $(SAMPLE_BINS) $(GAME_FILES)
 
 # ---- disk image: boot sector, kernel (whole sectors), disk pack ------------
-$(BUILD)/os.img: tools/mkimage.sh boot/boot.S boot/bootinfo.h $(BUILD)/kernel.bin $(BUILD)/games.pak
+$(BUILD)/os.img: tools/mkimage.sh boot/boot.S boot/stage2.S boot/bootinfo.h $(BUILD)/kernel.bin $(BUILD)/games.pak
 	sh tools/mkimage.sh $(BUILD)/kernel.bin $(BUILD)/games.pak $@
 
 # ---- running --------------------------------------------------------------

@@ -1,5 +1,6 @@
 #include "video.h"
 #include "io.h"
+#include "lib.h"
 #include "bootinfo.h"
 
 #ifndef HOST_SIM
@@ -14,15 +15,58 @@ extern uint8_t sim_framebuffer[SIM_W * SIM_H];
 extern const struct bootinfo bootinfo;      /* linker.ld puts it at BOOTINFO_ADDR */
 #endif
 
+/* The screen: 8 bits a pixel through the VGA palette, or direct colour (15,
+ * 16, 24 or 32 bits), which has no palette: then pal32[] holds the pixel
+ * for each palette index, and the pictures, which are made of indices, are
+ * converted as they are written. (A colour register that changes later
+ * only colours what is drawn after it, as the old, hardware-style display
+ * code has no way to say what to redraw; the 6502 machine's picture, drawn
+ * line by line from Atari colours, is not affected.) */
 static uint8_t *fb;
 static int pitch, width, height, scale, ox, oy;
+static int bytes = 1;                       /* bytes per pixel */
+static uint32_t pal32[256];
+static uint8_t red_size, red_pos, green_size, green_pos, blue_size, blue_pos;
 
-static void dac_set(uint8_t index, const uint8_t rgb[3])
+typedef uint32_t __attribute__((may_alias, aligned(1))) four_pixels;
+typedef uint16_t __attribute__((may_alias, aligned(1))) two_bytes;
+
+static uint32_t pack(const uint8_t rgb[3])
+{
+    return (uint32_t)(rgb[0] >> (8 - red_size)) << red_pos |
+           (uint32_t)(rgb[1] >> (8 - green_size)) << green_pos |
+           (uint32_t)(rgb[2] >> (8 - blue_size)) << blue_pos;
+}
+
+static void dac_write(uint8_t index, const uint8_t rgb[3])
 {
     outb(0x3C8, index);
     outb(0x3C9, rgb[0] >> 2);
     outb(0x3C9, rgb[1] >> 2);
     outb(0x3C9, rgb[2] >> 2);
+}
+
+static void dac_set(uint8_t index, const uint8_t rgb[3])
+{
+    if (bytes == 1)
+        dac_write(index, rgb);
+    else
+        pal32[index] = pack(rgb);
+}
+
+static uint32_t pixel(uint8_t index)
+{
+    return bytes == 1 ? index : pal32[index];
+}
+
+static void store(uint8_t *p, uint32_t v)
+{
+    switch (bytes) {
+    case 1: *p = (uint8_t)v; break;
+    case 2: *(two_bytes *)p = (uint16_t)v; break;
+    case 3: p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); break;
+    default: *(four_pixels *)p = v; break;
+    }
 }
 
 void video_init(void)
@@ -37,13 +81,26 @@ void video_init(void)
         pitch = bootinfo.fb_pitch;
         width = bootinfo.fb_width;
         height = bootinfo.fb_height;
+        bytes = (bootinfo.fb_bpp + 7) / 8;
+        if (bytes < 1 || bytes > 4)
+            bytes = 1;
+        red_size = bootinfo.red_size;
+        red_pos = bootinfo.red_pos;
+        green_size = bootinfo.green_size;
+        green_pos = bootinfo.green_pos;
+        blue_size = bootinfo.blue_size;
+        blue_pos = bootinfo.blue_pos;
+        if (bytes > 1 && (!red_size || !green_size || !blue_size || red_size > 8 ||
+                          green_size > 8 || blue_size > 8))
+            bytes = 1;                      /* not a layout we understand: never mind the colours */
     } else {
         fb = (uint8_t *)0xA0000;
         pitch = width = 320;
         height = 200;
     }
 #endif
-    scale = (width >= 2 * PF_W && height >= 2 * PF_H) ? 2 : 1;
+    scale = width / PF_W < height / PF_H ? width / PF_W : height / PF_H;
+    scale = scale < 1 ? 1 : scale > 3 ? 3 : scale;
     ox = (width - PF_W * scale) / 2;
     oy = (height - PF_H * scale) / 2;
     for (int i = 0; i < 128; i++)
@@ -57,19 +114,57 @@ void video_set_reg(uint8_t index, uint8_t atari_color)
     irq_restore(flags);
 }
 
-typedef uint32_t __attribute__((may_alias, aligned(1))) four_pixels;
+/* n pixels of one colour */
+static void fill_run(uint8_t *p, int n, uint32_t v)
+{
+    if (bytes == 1) {
+        uint32_t four = (v & 0xFF) * 0x01010101u;
+        int i = 0;
+        for (; i + 4 <= n; i += 4)
+            *(four_pixels *)(p + i) = four;
+        for (; i < n; i++)
+            p[i] = (uint8_t)v;
+        return;
+    }
+    for (int i = 0; i < n; i++, p += bytes)
+        store(p, v);
+}
 
 static void fill_screen_rect(int x, int y, int w, int h, uint8_t c)
 {
-    uint32_t four = c * 0x01010101u;
-    for (int r = 0; r < h; r++) {
-        uint8_t *p = fb + (y + r) * pitch + x;
-        int i = 0;
-        for (; i + 4 <= w; i += 4)
-            *(four_pixels *)(p + i) = four;
-        for (; i < w; i++)
-            p[i] = c;
+    uint32_t v = pixel(c);
+    for (int r = 0; r < h; r++)
+        fill_run(fb + (y + r) * pitch + x * bytes, w, v);
+}
+
+/* n pixels given as palette indices, each made sc times as wide */
+static void expand_row(uint8_t *dst, const uint8_t *src, int n, int sc)
+{
+    int i = 0;
+    if (bytes == 1 && sc == 2) {
+        for (; i + 4 <= n; i += 4) {
+            uint32_t p = *(const four_pixels *)(src + i);
+            uint32_t left = (p & 0xFF) * 0x0101 | (p >> 8 & 0xFF) * 0x01010000;
+            uint32_t right = (p >> 16 & 0xFF) * 0x0101 | (p >> 24) * 0x01010000;
+            *(four_pixels *)(dst + 2 * i) = left;
+            *(four_pixels *)(dst + 2 * i + 4) = right;
+        }
+        for (; i < n; i++)
+            *(two_bytes *)(dst + 2 * i) = (uint16_t)(src[i] * 0x0101);
+        return;
     }
+    for (; i < n; i++) {
+        uint32_t v = pixel(src[i]);
+        for (int k = 0; k < sc; k++, dst += bytes)
+            store(dst, v);
+    }
+}
+
+/* the row at dst, n * sc pixels wide, repeated on the sc - 1 rows below */
+static void repeat_rows(uint8_t *dst, int n, int sc)
+{
+    for (int k = 1; k < sc; k++)
+        memcpy(dst + k * pitch, dst, (size_t)n * (size_t)sc * (size_t)bytes);
 }
 
 void video_fill_border(void)
@@ -85,17 +180,9 @@ void video_span(int x, int y, const uint8_t *px, int n)
 {
     if (y < 0 || y >= PF_H || x < 0 || x + n > PF_W)
         return;
-    uint8_t *row = fb + (oy + y * scale) * pitch + ox + x * scale;
-    if (scale == 1) {
-        for (int i = 0; i < n; i++)
-            row[i] = px[i];
-        return;
-    }
-    for (int i = 0; i < n; i++)
-        row[2 * i] = row[2 * i + 1] = px[i];
-    uint8_t *next = row + pitch;
-    for (int i = 0; i < 2 * n; i++)
-        next[i] = row[i];
+    uint8_t *row = fb + (oy + y * scale) * pitch + (ox + x * scale) * bytes;
+    expand_row(row, px, n, scale);
+    repeat_rows(row, n, scale);
 }
 
 void video_fill(int x, int y, int w, int h, uint8_t c)
@@ -124,7 +211,8 @@ void video_machine_begin(void)
     for (int i = 0; i < 256; i++)
         dac_set((uint8_t)i, atari_palette256[i]);
     irq_restore(flags);
-    m_scale = (width >= 2 * MACH_PIC_W && height >= 2 * MACH_PIC_H) ? 2 : 1;
+    m_scale = width / MACH_PIC_W < height / MACH_PIC_H ? width / MACH_PIC_W : height / MACH_PIC_H;
+    m_scale = m_scale < 1 ? 1 : m_scale > 3 ? 3 : m_scale;
     int vw = width / m_scale, vh = height / m_scale;
     m_w = vw < MACH_PIC_W ? vw : MACH_PIC_W;
     m_h = vh < MACH_PIC_H ? vh : MACH_PIC_H;
@@ -153,20 +241,13 @@ void video_machine_line(int y, const uint8_t *px)
             to--;
     }
     shown_valid[y] = 1;
-    uint8_t *row = fb + (m_oy + at * m_scale) * pitch + m_ox + from * 4 * m_scale;
-    if (m_scale == 1) {
-        for (int i = from; i < to; i++, row += 4)
-            *(four_pixels *)row = old[i] = now[i];
+    if (from >= to)
         return;
-    }
-    for (int i = from; i < to; i++, row += 8) {
-        uint32_t p = old[i] = now[i];
-        uint32_t left = (p & 0xFF) * 0x0101 | (p >> 8 & 0xFF) * 0x01010000;
-        uint32_t right = (p >> 16 & 0xFF) * 0x0101 | (p >> 24) * 0x01010000;
-        four_pixels *a = (four_pixels *)row, *b = (four_pixels *)(row + pitch);
-        a[0] = b[0] = left;
-        a[1] = b[1] = right;
-    }
+    for (int i = from; i < to; i++)
+        old[i] = now[i];
+    uint8_t *row = fb + (m_oy + at * m_scale) * pitch + (m_ox + from * 4 * m_scale) * bytes;
+    expand_row(row, px + m_cx + from * 4, (to - from) * 4, m_scale);
+    repeat_rows(row, (to - from) * 4, m_scale);
 }
 
 void video_machine_border(uint8_t c)
@@ -194,23 +275,47 @@ void video_machine_end(void)
 /* ---- messages that must get through ----------------------------------------
  * Drawn straight into the frame buffer in two colours of their own, without
  * ANTIC (which may be what broke) and without memory that starts out as
- * zeros (it may not be there yet), from what the boot sector found out. */
+ * zeros (it may not be there yet), from what the boot loader found out. */
 
 struct surface {
     uint8_t *p;
-    int pitch, w, h;
+    int pitch, w, h, bytes;
 };
 
 static struct surface boot_surface(void)
 {
-    struct surface s = { (uint8_t *)0xA0000, 320, 320, 200 };
+    struct surface s = { (uint8_t *)0xA0000, 320, 320, 200, 1 };
     if (bootinfo.fb_addr) {
         s.p = (uint8_t *)bootinfo.fb_addr;
         s.pitch = bootinfo.fb_pitch;
         s.w = bootinfo.fb_width;
         s.h = bootinfo.fb_height;
+        s.bytes = bootinfo.fb_bpp > 8 ? (bootinfo.fb_bpp + 7) / 8 : 1;
     }
     return s;
+}
+
+/* a colour as the screen wants it; 8-bit modes get palette entries 254 (the
+ * colour) and 255 (white... or the other colour) */
+static uint32_t rgb_pixel(uint8_t r, uint8_t g, uint8_t b, uint8_t palette_index)
+{
+    const uint8_t rgb[3] = { r, g, b };
+    if (bootinfo.fb_bpp <= 8 || !bootinfo.fb_addr) {
+        dac_write(palette_index, rgb);
+        return palette_index;
+    }
+    if (!bootinfo.red_size || !bootinfo.green_size || !bootinfo.blue_size)
+        return 0;
+    return (uint32_t)(r >> (8 - bootinfo.red_size)) << bootinfo.red_pos |
+           (uint32_t)(g >> (8 - bootinfo.green_size)) << bootinfo.green_pos |
+           (uint32_t)(b >> (8 - bootinfo.blue_size)) << bootinfo.blue_pos;
+}
+
+static void put_pixel(const struct surface *s, int x, int y, uint32_t v)
+{
+    uint8_t *p = s->p + y * s->pitch + x * s->bytes;
+    for (int i = 0; i < s->bytes; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
 }
 
 static uint8_t internal_code(char c)        /* ASCII -> the font's order */
@@ -221,14 +326,13 @@ static uint8_t internal_code(char c)        /* ASCII -> the font's order */
 
 static void __attribute__((noreturn)) stop_with(const char *text)
 {
-    static const uint8_t red[3] = { 160, 24, 24 }, white[3] = { 255, 255, 255 };
     struct surface s = boot_surface();
-    dac_set(254, red);
-    dac_set(255, white);
+    uint32_t back = rgb_pixel(160, 24, 24, 254), fore = rgb_pixel(255, 255, 255, 255);
     for (int y = 0; y < s.h; y++)
         for (int x = 0; x < s.w; x++)
-            s.p[y * s.pitch + x] = 254;
-    int k = s.w >= 640 ? 2 : 1, x0 = 16 * k, x = x0, y = 16 * k;
+            put_pixel(&s, x, y, back);
+    int k = s.w / 400 < 1 ? 1 : s.w / 400 > 3 ? 3 : s.w / 400;
+    int x0 = 16 * k, x = x0, y = 16 * k;
     for (; *text; text++) {
         if (*text == '\n' || x + 8 * k > s.w) {
             x = x0;
@@ -240,7 +344,7 @@ static void __attribute__((noreturn)) stop_with(const char *text)
         for (int r = 0; r < 8 * k && y + r < s.h; r++)
             for (int c = 0; c < 8 * k; c++)
                 if (g[r / k] & (0x80 >> (c / k)))
-                    s.p[(y + r) * s.pitch + x + c] = 255;
+                    put_pixel(&s, x + c, y + r, fore);
         x += 8 * k;
     }
     for (;;)

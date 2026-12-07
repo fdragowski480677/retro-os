@@ -5,8 +5,11 @@
  * 2 failed, 3 skipped - and blktest_done becomes 1 at the end; the test on
  * the host reads them out of memory. */
 #include <stdint.h>
+#include "bootinfo.h"
 #include "blk.h"
 #include "lib.h"
+
+extern const struct bootinfo bootinfo;      /* linker.ld puts it at BOOTINFO_ADDR */
 
 uint8_t blktest_result[16];
 volatile uint32_t blktest_done;
@@ -27,7 +30,7 @@ void kmain(void)
     check(0, ready);                                        /* the boot disk was found */
     if (ready) {
         check(1, blk_read(0, a, 1) && a[510] == 0x55 && a[511] == 0xAA);
-        check(2, blk_read(1, a, 1) && !memcmp(a, (void *)0x10000, 512));    /* the kernel */
+        check(2, blk_read(1 + STAGE2_SECTORS, a, 1) && !memcmp(a, (void *)0x10000, 512));    /* the kernel */
 
         blk_read(1000, a, 1);                               /* nothing may be written yet */
         fill(b, 512, 1);
@@ -62,6 +65,8 @@ void kmain(void)
                       !memcmp(b, c, 512 * 4) && blk_read(0x10000000u, a, 1));
         }
     }
+    /* where the boot loader says the disk pack starts: its header is there */
+    check(12, blk_read(bootinfo.pack_lba, a, 1) && !memcmp(a, "RETROPAK", 8) && bootinfo.pack_sectors == 1);
     blktest_done = 1;
     for (;;)
         __asm__ volatile ("cli; hlt");

@@ -128,14 +128,15 @@ part of the repository.
 
 ### Sound
 
-With a Sound Blaster (2.0 or newer, ISA) POKEY is synthesized in full: four
+With a sound card (Intel HD Audio, AC'97, or a Sound Blaster 2.0 or newer;
+the first one found is used) POKEY is synthesized in full: four
 voices at once, the polynomial-counter distortions, 16-bit joined channels,
 the 15 kHz and 1.79 MHz clocks, high-pass filters and volume-only samples.
 This works for `SOUND`, `POKE` and 6502 programs. While a program runs,
 samples are made scan line by scan line, so changes within a frame are heard.
 
-Without one (most modern PCs) the PC speaker plays one voice: the loudest
-channel, with noise imitated by wobbling the pitch.
+Without a card the PC speaker plays one voice: the loudest channel, with
+noise imitated by wobbling the pitch.
 
 ### Keys
 
@@ -143,6 +144,9 @@ channel, with noise imitated by wobbling the pitch.
 |---|---|
 | arrows | cursor keys (Ctrl+- = + *), and joystick 0 for `STICK(0)` |
 | Right Ctrl or Left Alt | joystick fire button (`STRIG(0)`) |
+| numeric keypad 8 4 6 2 and 7 9 1 3 | joystick 0, with the diagonals |
+| keypad 0, keypad Enter | joystick 0 fire (keypad Enter is RETURN in BASIC) |
+| Scroll Lock | joystick 1 on W A S D, Left Shift fires (the Scroll Lock LED shows it) |
 | Enter, Backspace, Tab, Esc | RETURN, DELETE BACK S, TAB, ESC |
 | Home | CLEAR |
 | Insert / Shift+Insert | insert character / insert line |
@@ -153,6 +157,9 @@ channel, with noise imitated by wobbling the pitch.
 | F5 / Shift+F5 | RESET (program kept) / switch off and on |
 | F6 | HELP |
 | F7 or Pause | BREAK |
+| F9 | pause (again, or RESET, to go on) |
+| F10 | run without waiting for the next frame, while held |
+| F12 | reserved for the menu (not there yet) |
 | Ctrl+letter, Ctrl+, . ; | graphics characters, as on the Atari |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | stop/start output / bell / end of file |
 
@@ -193,8 +200,9 @@ magazine listings did it.
 - In BASIC there are no player/missile graphics, display list interrupts or
   fine scrolling, and changing the display list has no effect.
 - Sound changes are placed to the scan line, not to the exact cycle, and
-  GTIA's console speaker and two-tone mode are silent. Full sound needs an
-  ISA Sound Blaster.
+  GTIA's console speaker and two-tone mode are silent. Full sound needs a
+  sound card: Intel HD Audio, AC'97 or a Sound Blaster; without one, the PC
+  speaker plays one voice.
 - The disk is read-only, there is no DOS on it, and the cassette is RAM.
 - Speed differs from a 1.77 MHz 6502.
 
@@ -204,24 +212,37 @@ magazine listings did it.
 
 ```
 BIOS loads sector 0 to 0x7C00 (16-bit real mode)
- ├─ int 15h  E801h   memory size              -> bootinfo at 0x500
- ├─ int 13h  42h     load the kernel           -> 0x10000
- ├─ int 10h  4F02h   VESA 800x600x256 (or VGA 320x200 as fallback)
- ├─ A20, GDT, CR0.PE  32-bit protected mode
- └─ kernel: interrupts, timer (1000 Hz, 50 Hz "vertical blank"), keyboard,
-    then the OS cold start and BASIC
+ └─ boot sector: int 13h 42h loads stage 2 (2 KiB, LBA 1-4) to 0x7E00
+     └─ stage 2:
+         ├─ int 15h  E801h   memory size              -> bootinfo at 0x500
+         ├─ int 13h  42h     load the kernel           -> 0x10000, then the disk pack -> 1 MiB
+         ├─ int 10h  4F00h/4F01h/4F02h   VESA: the best mode (see below), or VGA 320x200
+         ├─ A20, GDT, CR0.PE  32-bit protected mode
+         └─ kernel: interrupts, timer (1000 Hz, 50 Hz "vertical blank"), keyboard,
+            sound card, then the OS cold start and BASIC
 ```
+
+The disk is: sector 0 the boot sector, 4 sectors of stage 2, the kernel, the
+disk pack. Stage 2 tells the kernel where the pack is (`bootinfo.pack_lba`).
+
+Stage 2 asks the video card for every mode and takes the one in which the
+picture fits the most times over (at most 3x), with a linear frame buffer
+and 8, 15, 16, 24 or 32 bits a pixel; of equals it prefers 8 bits (the
+Atari palette goes through the VGA palette, no conversion) and then the
+smaller screen. `BOOT_BPP=16 make` (and `BOOT_SCALE=2`) force a depth or limit
+the size, for cards that misbehave. Without VESA it uses VGA mode 13h. Direct
+colour has no palette: the picture is converted as it is written.
 
 The Atari's 64 KiB address space is an array in the kernel (`vmem`).
 Programs see RAM, the read-only BASIC and OS ROM areas and the hardware
-registers at the real addresses. The 320×192 playfield is drawn 2× on
-the 800×600 screen with the border colour around it, like a TV picture. VGA
-palette entries 128-137 act as the GTIA colour registers, so `SETCOLOR`
-recolours the screen instantly, as on the Atari.
+registers at the real addresses. The picture is drawn 2× or 3× on the
+screen with the border colour around it, like a TV picture. In the 8-bit
+modes the VGA palette entries 128-137 act as the GTIA colour registers, so
+`SETCOLOR` recolours the screen instantly, as on the Atari.
 
 | file | what it is |
 |---|---|
-| `boot/boot.S` | boot sector: BIOS calls, VESA mode, protected mode |
+| `boot/boot.S`, `stage2.S` | boot sector, and the loader it starts: BIOS calls, kernel and pack, VESA mode, protected mode |
 | `kernel/atari.h`, `memmap.c` | the 65XE memory map, ROM, hardware registers, VBI |
 | `kernel/display.c` | ANTIC/GTIA: GRAPHICS 0-15, colours, character sets |
 | `kernel/editor.c` | E:, the screen editor |
@@ -230,7 +251,8 @@ recolours the screen instantly, as on the Atari.
 | `kernel/cio.c` | IOCBs and devices E: S: K: P: C: |
 | `kernel/sound.c` | POKEY registers: sends them to the synthesizer or the PC speaker |
 | `kernel/pokeysnd.c` | POKEY sound synthesis |
-| `kernel/sb.c` | Sound Blaster output |
+| `kernel/audio.c` `hda.c` `ac97.c` `sb.c` `pci.c` | sound cards: Intel HD Audio, AC'97, Sound Blaster (and the PCI bus) |
+| `kernel/blk.h` `ata.c` | the boot disk through ATA, written only where allowed |
 | `kernel/cpu6502.c` `machine.c` `antic.c` | the 6502 machine: CPU, bus, POKEY/PIA, ANTIC/GTIA |
 | `kernel/xos.c` | the OS ROM the 6502 programs see |
 | `kernel/pack.c` `diskmenu.c` | drive D1: and the DOS menu |
@@ -239,7 +261,8 @@ recolours the screen instantly, as on the Atari.
 | `kernel/selftest.c` | the Self Test |
 | `kernel/idt.c` `isr.S` `timer.c` `kjmp.S` | interrupts, timer, RESET handling |
 | `font/atascii.txt` | the character set as editable ASCII art |
-| `tools/asm6502.py`, `mkpack.py`, `qemu_shot.py` | assembler, disk builder, QEMU test driver |
+| `tools/asm6502.py`, `mkpack.py`, `mkimage.sh`, `qemu_shot.py` | assembler, disk pack and disk image builders, QEMU screenshots |
+| `tools/qemu_matrix.py` | tests of the real kernel on QEMU's PC hardware: cards, disks, video modes, keys |
 | `host/sim.c`, `host/*.sh` | run and test everything on Linux, without QEMU |
 
 ### Testing without QEMU
@@ -258,6 +281,11 @@ synthesizer alone.
 
 `tools/qemu_shot.py` boots the real kernel in QEMU, types keys and takes
 screenshots; `QEMU_WAV=out.wav` records its Sound Blaster.
+
+`make qemu-test` (`tools/qemu_matrix.py`) tests what only the real kernel
+can show: timing, every sound card (the recording is checked for pitch, gaps
+and silence), the disk driver on three kinds of disk, each colour depth, the
+keypad and second joystick, pause, speed-up, a panic, too little memory.
 
 `make cputest` runs Klaus Dormann's 6502 functional test, which you need to
 download first (see the Makefile).
