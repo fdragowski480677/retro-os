@@ -3,15 +3,21 @@
  * A 65XE with a disk drive boots DOS, and BASIC's DOS statement then shows
  * the DOS menu. RETRO OS's boot disk holds program files instead; this
  * menu lists them and runs one with a single key:
- *   binary files (.XEX .COM ...), boot disks (.ATR) and cartridges
- *   (.CAR .ROM) run on the 6502; BASIC programs (.BAS, saved with SAVE)
- *   and listings (.LST, saved with LIST) go back to BASIC to be run. */
+ *   binary files (.XEX .COM ...), boot disks (.ATR .XFD), cartridges
+ *   (.CAR .ROM) and boot tapes (.CAS) run on the 6502; BASIC programs (saved
+ *   with SAVE) and listings (saved with LIST) go back to BASIC to be run.
+ * A digit 1-4 before the letter puts a disk image in that drive instead
+ * (D: then works on it), 0 empties the drives, and any other tape is put in
+ * the recorder for CLOAD. What a file is, filekind.c says. */
 #include "diskmenu.h"
 #include "arch.h"
 #include "cio.h"
+#include "filekind.h"
 #include "keyboard.h"
 #include "machine.h"
 #include "pack.h"
+#include "sio.h"
+#include "tape.h"
 #include "xos.h"
 #include "lib.h"
 
@@ -54,19 +60,11 @@ static const char *ext_of(const char *name)
     return dot ? dot + 1 : "";
 }
 
-static const char *kind_text(int i)
+static int kind_of(int i)
 {
     uint32_t len;
     const uint8_t *data = pack_data(i, &len);
-    const char *ext = ext_of(pack_name(i));
-    if (!strcmp(ext, "BAS")) return "BASIC PROGRAM";
-    if (!strcmp(ext, "LST")) return "BASIC LISTING";
-    switch (xos_media_kind(pack_name(i), data, len)) {
-    case MEDIA_XEX: return "BINARY FILE";
-    case MEDIA_ATR: return "BOOT DISK";
-    case MEDIA_CAR: return "CARTRIDGE";
-    default:        return "";
-    }
+    return file_kind(pack_name(i), data, len);
 }
 
 static void show_page(int first)
@@ -91,7 +89,7 @@ static void show_page(int first)
         for (int k = 0; k < 3; k++)
             cio_put(0, (uint8_t)(ext[k] && k < (int)strlen(ext) ? ext[k] : ' '));
         print("  ");
-        const char *kind = kind_text(i);
+        const char *kind = file_kind_text(kind_of(i));
         print(kind);
         for (int k = (int)strlen(kind); k < 13; k++)
             cio_put(0, ' ');
@@ -102,6 +100,7 @@ static void show_page(int first)
     if (n > PER_PAGE)
         print("SPACE: MORE FILES\x9b");
     print("LETTER: RUN IT     RETURN: BASIC\x9b");
+    print("1-4 + LETTER: IN DRIVE   0: EMPTY\x9b");
     print("WHILE IT RUNS: F5 RESET, SHIFT+F5 OFF");
 }
 
@@ -113,6 +112,20 @@ static void message(const char *s)
     print("\x9bPRESS A KEY");
     uint8_t c;
     key(&c);
+}
+
+/* an image of a disk file goes in drive `unit` */
+static void mount(int unit, int i)
+{
+    uint32_t len;
+    const uint8_t *data = pack_data(i, &len);
+    if (kind_of(i) == FK_DISK && disk_mount(unit, (uint8_t *)data, len)) {
+        char text[] = "IN DRIVE D1:";
+        text[10] = (char)('0' + unit);
+        message(text);
+        return;
+    }
+    message("THAT IS NOT A DISK.");
 }
 
 int disk_menu(char name[20])
@@ -130,23 +143,43 @@ int disk_menu(char name[20])
             first = first + PER_PAGE < n ? first + PER_PAGE : 0;
             continue;
         }
+        int unit = 0;
+        if (c == '0') {
+            for (int u = 1; u <= 4; u++)
+                disk_eject(u);
+            message("THE DRIVES ARE EMPTY.");
+            continue;
+        }
+        if (c >= '1' && c <= '4') {         /* a drive number, then the file */
+            unit = c - '0';
+            if (key(&c))
+                continue;
+        }
         if (c >= 'a' && c <= 'z')
             c = (uint8_t)(c - 32);
         int i = first + (c - 'A');
         if (c < 'A' || c > 'Z' || i >= n || i >= first + PER_PAGE)
             continue;
+        if (unit) {
+            mount(unit, i);
+            continue;
+        }
 
-        const char *ext = ext_of(pack_name(i));
-        if (!strcmp(ext, "BAS") || !strcmp(ext, "LST")) {
+        uint32_t len;
+        const uint8_t *data = pack_data(i, &len);
+        int kind = kind_of(i);
+        if (kind == FK_BASIC || kind == FK_LISTING) {
             memcpy(name, "D:", 2);
             memcpy(name + 2, pack_name(i), strlen(pack_name(i)) + 1);
             cio_put(0, 0x7D);
-            return ext[0] == 'B' ? MENU_RUN_BAS : MENU_ENTER_LST;
+            return kind == FK_BASIC ? MENU_RUN_BAS : MENU_ENTER_LST;
         }
-        uint32_t len;
-        const uint8_t *data = pack_data(i, &len);
+        if (kind == FK_CAS && tape_insert(data, len) && !tape_is_boot()) {
+            message("TAPE IN THE RECORDER. USE CLOAD.");
+            continue;
+        }
         /* with SHIFT, a DOS disk boots to BASIC's READY; does not return */
-        if (machine_run(pack_name(i), data, len, !strcmp(ext, "ATR") && kbd_shift()) < 0) {
+        if (machine_run(pack_name(i), data, len, kind == FK_DISK && kbd_shift()) < 0) {
             show_page(first);
             message("THAT IS NOT A PROGRAM.");
         }

@@ -191,12 +191,18 @@ $(BUILD)/carttest: host/carttest.c kernel/cart.c kernel/cart.h
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -DHOST_SIM -Ikernel -o $@ host/carttest.c kernel/cart.c kernel/lib.c
 
-test: $(BUILD)/carttest $(BUILD)/packtest $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/siotest $(BUILD)/cyctest $(BUILD)/coretest
+$(BUILD)/kindtest: host/kindtest.c kernel/filekind.c kernel/cart.c kernel/filekind.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -DHOST_SIM -Ikernel -o $@ host/kindtest.c kernel/filekind.c kernel/cart.c kernel/lib.c
+
+test: $(BUILD)/kindtest $(BUILD)/carttest $(BUILD)/packtest $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/siotest $(BUILD)/cyctest $(BUILD)/coretest
 	$(BUILD)/cyctest
 	$(BUILD)/coretest
 	$(BUILD)/pokeytest
 	$(BUILD)/siotest
 	$(BUILD)/carttest
+	$(BUILD)/kindtest
 	sh host/ptest.sh $(BUILD)
 	$(BUILD)/sndtest
 	$(BUILD)/fptest

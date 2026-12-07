@@ -28,6 +28,7 @@
 #include "pack.h"
 #include "pokey.h"
 #include "dos.h"
+#include "filekind.h"
 #include "sio.h"
 #include "tape.h"
 
@@ -1267,19 +1268,14 @@ static void boot_continue(void)
 
 int xos_media_kind(const char *name, const uint8_t *data, uint32_t len)
 {
-    const char *dot = strchr(name, '.');
-    const char *ext = dot ? dot + 1 : "";
-    if (len >= 16 && data[0] == 0x96 && data[1] == 0x02)
-        return MEDIA_ATR;
-    if (len >= 8 && !memcmp(data, "FUJI", 4))
-        return MEDIA_CAS;
-    if (len >= 16 && !memcmp(data, "CART", 4))
-        return cart_type_supported(data[7], len - 16) ? MEDIA_CAR : -1;
-    if (len >= 6 && data[0] == 0xFF && data[1] == 0xFF)
-        return MEDIA_XEX;
-    if (!strcmp(ext, "ROM") && cart_raw_type(len))
-        return MEDIA_CAR;
-    return -1;
+    switch (file_kind(name, data, len)) {
+    case FK_XEX:  return MEDIA_XEX;
+    case FK_DISK: return MEDIA_ATR;
+    case FK_CAR:
+    case FK_ROM:  return MEDIA_CAR;
+    case FK_CAS:  return MEDIA_CAS;
+    default:      return -1;
+    }
 }
 
 static void cpu_start_state(void)

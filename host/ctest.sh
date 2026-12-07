@@ -101,5 +101,16 @@ check 'DOS{RET}B{WAIT 100}' "ST 01 DATA 00057B"
 grep -q 'ST 01 DATA 8186FC' $OUT.txt && ok || bad "the second record is the next on the tape" "$(show)"
 unset RETRO_PACK RETRO_CAS
 
+# ---- tapes in the disk menu: a boot tape runs, any other is put in the recorder ----------------
+cp $D/boot.cas $D/BOOT.CAS; cp $D/t.cas $D/DATA.CAS
+python3 tools/mkpack.py -o $D/tapes.pak $D/BOOT.CAS $D/DATA.CAS >/dev/null || exit 1
+export RETRO_PACK=$D/tapes.pak
+# the menu: A BOOT.CAS  B DATA.CAS
+check 'DOS{RET}' "A  BOOT     CAS  CASSETTE TAPE"
+check 'DOS{RET}A{WAIT 80}' "BOOTED, DOSINI CALLS: 01"
+check "DOS{RET}B{WAIT 10}" "TAPE IN THE RECORDER. USE CLOAD."
+check "DOS{RET}B{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s CLOAD '' RUN)" "TAPE OK"
+unset RETRO_PACK
+
 echo "ctest: $pass passed, $fail failed"
 [ $fail = 0 ]

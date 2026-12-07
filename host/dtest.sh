@@ -174,5 +174,27 @@ disk_ok $D/d2.atr "OUT.DAT *20"
 file_is $D/d2.atr OUT.DAT "b'HELLO FROM THE 6502\\x9b'"
 unset RETRO_PACK RETRO_D2 RETRO_D2_SAVE
 
+# ---- disk images in the pack: mounted from the menu, saved with the pack ---------------------------
+$CHK make $D/PY.ATR $D/h.txt $D/r.bin
+python3 tools/mkpack.py -o $D/img.pak --free 65536 $D/PY.ATR >/dev/null || exit 1
+export RETRO_PACK=$D/img.pak
+check 'DOS{RET}' "A  PY       ATR  BOOT DISK"
+NEWFILE='OPEN #1,8,0,"D2:NEW.TXT":PRINT #1;"WRITTEN HERE":CLOSE #1'
+check "DOS{RET}2A{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s 'DIM A$(40):OPEN #1,6,0,"D2:*.*":INPUT #1,A$:PRINT A$:INPUT #1,A$:PRINT A$')" "  R       BIN 008"
+check "DOS{RET}2A{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s 'OPEN #1,4,0,"D1:H.TXT"')" "READY"                 # D1: is still the pack
+check "DOS{RET}2A{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s 'OPEN #1,4,0,"D1:NOPE.TXT"')" "ERROR-   170"
+check "DOS{RET}2A{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s 'OPEN #1,4,0,"D3:H.TXT"')" "ERROR-   138"
+export RETRO_PACK_SAVE=1
+check "DOS{RET}2A{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s "$NEWFILE")"'{WAIT 150}' "READY"
+rm -rf $D/xp; python3 tools/mkpack.py extract $D/img.pak $D/xp PY.ATR
+$CHK check $D/xp/PY.ATR > $OUT.chk 2>&1 && ok || bad "the disk image in the pack after writing" "$(head -3 $OUT.chk)"
+grep -q 'NEW.TXT' $OUT.chk && ok || bad "a file written to a mounted disk is saved with the pack" "$(cat $OUT.chk)"
+file_is $D/xp/PY.ATR NEW.TXT "b'WRITTEN HERE\\x9b'"
+file_is $D/xp/PY.ATR H.TXT "b'HELLO FROM PYTHON\\x9b'"
+# 0 empties the drives, D2: has nothing again; and with the disk in D1: the pack's files are hidden
+check "DOS{RET}2A{WAIT 10}x{WAIT 10}0{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s 'OPEN #1,4,0,"D2:H.TXT"')" "ERROR-   138"
+check "DOS{RET}1A{WAIT 10}x{WAIT 10}{RET}{WAIT 10}$(s 'OPEN #1,4,0,"D:NEW.TXT"')" "READY"
+unset RETRO_PACK RETRO_PACK_SAVE
+
 echo "dtest: $pass passed, $fail failed"
 [ $fail = 0 ]
