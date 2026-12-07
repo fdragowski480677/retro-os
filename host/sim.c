@@ -14,6 +14,8 @@
  *   {RET} {UP} {DOWN} {LEFT} {RIGHT} {CLR} {BS} {DEL} {INS} {DELLINE}
  *   {INSLINE} {TAB} {ESC} {INV} {CAPS} {CTRL-x}       keys
  *   {BREAK} {RESET} {COLD} {START} {SELECT} {OPTION} {HELP}
+ *   {COLD OPTION}  switch off and on with OPTION held (BASIC stays off)
+ *   {SHIFT-x}      the letter x typed with SHIFT held (SHIFT+letter in the disk menu)
  *   {WAIT n}   let n frames (1/50 s) pass, e.g. while a program runs
  *   {SNAP}     extra screenshot: shot-1.png, shot-2.png, ...
  *   {STICK n}  joystick 0 as STICK(0) reads it: 15 centre, 14 up, 13 down,
@@ -21,9 +23,11 @@
  *   {TRIG n}   fire button: 1 pressed, 0 released
  *
  * $RETRO_WAV names a .wav file to record the sound to.
- * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. While a 6502
- * program runs, the script goes on frame by frame; it should end with a
- * {WAIT n} to let the program run before the final screenshot.
+ * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. The machine runs
+ * for ever and the script goes on frame by frame: a key is typed when the
+ * last one has been taken. The simulator stops one frame after the script
+ * ends and BASIC (or the program) waits for a key, or right after a final
+ * {WAIT n}, which lets a program run before the last screenshot.
  */
 #include <setjmp.h>
 #include <stdio.h>

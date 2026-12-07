@@ -5,7 +5,9 @@ and PIA run cycle by cycle, 1 773 447 cycles a second, 312 scan lines of
 114 cycles per frame. Everything the user sees, BASIC included, is drawn by
 ANTIC and GTIA from the 64 KiB of Atari memory (`vmem`).
 
-The operating system and BASIC are not 6502 code. Their entry points in
+There is one machine and nothing else: BASIC runs on it as well as every
+program from the disk. `machine_main()` switches it on and steps the CPU for
+ever. The operating system and BASIC are not 6502 code. Their entry points in
 "ROM" ($C000-$FFFF, $A000-$BFFF) are tiny stubs holding a trap opcode
 (`$02 nn`), and the work is done in C. While C code runs, machine time goes
 on: interrupts are taken, display lists are followed, sound plays.
@@ -23,9 +25,10 @@ on: interrupts are taken, display lists are followed, sound plays.
 | `sio.c` | disk drives D1:-D4: and the serial bus | `pokey_serial_in()`, `sio_command_frame()` |
 | `cart.c` | cartridges | `cart_read/write/control` |
 | `machine.c` | bus, memory banking, time, frames | |
-| `xos.c` | the OS: interrupts, CIO, SIO, booting, RESET | trap opcodes |
-| `bparse/bexec/bexpr/blist/bmem.c`, `fp.c` | Atari BASIC and the math pack | CIO, `machine_spend()` |
-| `editor.c`, `screen.c`, `keyboard.c`, `cio.c` | E: S: K: and friends | |
+| `xos.c` | the OS: reset, interrupts, CIO, SIO, booting | trap opcodes |
+| `bparse/bexec/bexpr/blist/bmem.c`, `fp.c` | Atari BASIC and the math pack | CIO, `bus_read()`, `machine_spend()` |
+| `editor.c`, `screen.c`, `keyboard.c`, `cio.c` | the handlers E: S: K: P: C: and CIO calls from C | CIO's device tables |
+| `display.c`, `memmap.c` | GRAPHICS modes (display list, screen memory); the RAM | |
 
 ## Time
 
@@ -108,6 +111,61 @@ ROM in RAM. C code called that way may:
   parked in ROM, interrupts included; `machine_call(addr)` runs a 6502
   subroutine to its RTS (USR(), handlers in HATABS, DOS).
 
-BASIC runs inside its trap at $A000 for ever. Each statement spends about
-the time a real 65XE needs. RESET and cold start leave everything with a
-longjmp to the top.
+## Power on, RESET and the OS
+
+`machine_main()` clears the RAM, builds the ROM images (`xos_power_on()`),
+resets the chips and the CPU. The CPU starts at the address in $FFFC, a trap,
+and the OS takes over like the XL/XE one does:
+
+* warm or cold is decided by the power-up bytes PUPBT1-3 (and COLDST, which
+  is set until a start is done). A cold start clears the RAM, sets RAMSIZ and
+  BASICF (BASIC is off if OPTION is held down or the medium says so), then
+  both initialise the OS variables, the device table in HATABS, the IOCBs
+  (E: on #0, which opens GRAPHICS 0), PORTB and the interrupt enables;
+* then the boot sequence: a cartridge's init, a boot disk, a binary file, and
+  at last the cartridge's start address. BASIC is a cartridge: its ROM at
+  $A000 under PORTB bit 1 has the trap at its start and the vectors at
+  $BFFA ($A000), $BFFC (0), $BFFD (4) and $BFFE (an RTS), so the same code
+  starts it;
+* BASIC's C code runs inside that trap, on the C stack of the main loop. A
+  `JMP $A000` from deeper in (a USR routine, an interrupt) leaves all the
+  nested C code first (`machine_rerun()`), so the C stack does not grow.
+
+RESET (F5) and switching off and on (Shift+F5) are looked at once a frame and
+leave all C code by `longjmp` to the main loop, from wherever it is. RESET
+resets the chips and the CPU; the OS starts warm and BASIC keeps its program.
+Off and on clears the RAM first. A medium (a program from the disk menu) is
+put in with `machine_run()`: BASIC's RAM is saved, the machine is switched
+off and on, the OS boots the medium; when the program goes back to DOS or
+Shift+F5 is pressed, the RAM is put back and the OS starts warm.
+
+## CIO, from C too
+
+The IOCBs are in memory at $0340 and CIO is the OS ROM's: `cio_open()`,
+`cio_get()`, `cio_put()`... fill an IOCB like a program, put 16 * n in X and
+call CIOV with `machine_call()`; the status is Y. The handlers E: S: K: P: C:
+are C behind the device tables (so are D: and the 6502 handlers programs add
+to HATABS, which CIO calls like any other). A K: or E: read with no key
+sets the PC back on the handler's trap after letting some cycles pass, so
+the interrupts go on, and the handler is tried again: that is the only way
+of waiting for a key.
+
+## Pictures and PEEK/POKE
+
+ANTIC and GTIA draw everything. `GRAPHICS` (the S: handler, `display.c`)
+only builds a display list and screen memory below RAMTOP and sets the OS
+variables; the vertical blank copies the shadow registers (colours,
+SDMCTL, SDLSTL, CHBAS, GPRIOR ...) to the chips. `PEEK` and `POKE` are
+`bus_read()` and `bus_write()`: ROM, the hardware registers and the
+cartridge behave as they do for the 6502. The vertical blank, the timers,
+key repeat, attract mode, the joysticks, BREAK and the other interrupts are
+the OS ROM's 6502 code with traps for the work.
+
+## BASIC on the machine
+
+After every statement BASIC spends machine time with `machine_spend()`
+(`statement_cycles()` in bexec.c says how many; one flat figure for now).
+`USR(addr, a, b ...)` is `machine_call_with()`: the arguments are pushed as
+Atari BASIC does, the count on top and then each argument's high and low
+byte, first to last, above the return address; the result is in FR0
+($D4/$D5). Machine code that never returns is left by RESET.

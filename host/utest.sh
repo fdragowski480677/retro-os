@@ -89,6 +89,7 @@ check 'A=PEEK(54283):B=PEEK(54283):? A<>B;" OK"{RET}'          '1 OK'
 check '10 FOR I=1 TO 200:V=PEEK(54283):IF V>M THEN M=V
 20 NEXT I:? M>100;" OK"{RET}RUN{RET}'                   '1 OK'
 check '{STICK 14}? STICK(0){RET}{WAIT 3}'                   '14'
+check '{HELP}{WAIT 3}? PEEK(732){RET}'                      '17'    # HELPFG, set by the keyboard interrupt
 
 # ---- a device handler X: added to HATABS ----
 X='GOSUB 9000:POKE 812,88:POKE 813,160:POKE 814,6'

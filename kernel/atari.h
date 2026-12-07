@@ -5,7 +5,7 @@
  * work. Names follow the Atari OS manuals ("Mapping the Atari").
  *
  *   $0000-$00FF  page zero: OS ($00-$7F) and BASIC ($80-$FF) variables
- *   $0100-$01FF  6502 stack (unused here)
+ *   $0100-$01FF  6502 stack
  *   $0200-$047F  OS variables, IOCBs ($0340)
  *   $0480-$06FF  BASIC / user area, LBUFF ($0580)
  *   $0700-$9FFF  free RAM: BASIC program, then screen memory at the top
