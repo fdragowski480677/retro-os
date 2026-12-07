@@ -8,6 +8,7 @@
 #include "editor.h"
 #include "atari.h"
 #include "display.h"
+#include "machine.h"
 #include "keyboard.h"
 #include "memmap.h"
 #include "sound.h"
@@ -54,14 +55,6 @@ static void put_cell(int r, int c, uint8_t code)
 {
     uint16_t a = cell(r, c);
     vmem[a] = code;
-    display_write(a);
-}
-
-static void redraw_rows(int first, int last)
-{
-    for (int r = first; r <= last; r++)
-        for (int c = 0; c < 40; c++)
-            display_write(cell(r, c));
 }
 
 /* ---- logical lines ------------------------------------------------------ */
@@ -122,7 +115,6 @@ static void cursor_off(void)
     if (cursor_drawn[swapped]) {
         uint16_t a = peekw(OLDADR);
         vmem[a] = vmem[OLDCHR];
-        display_write(a);
         cursor_drawn[swapped] = 0;
     }
 }
@@ -136,7 +128,6 @@ static void cursor_on(void)
     pokew_raw(OLDADR, a);
     vmem[OLDCHR] = vmem[a];
     vmem[a] ^= 0x80;
-    display_write(a);
     cursor_drawn[swapped] = 1;
 }
 
@@ -153,13 +144,19 @@ static void enter(void)
     cursor_off();
 }
 
-static void leave(void)
+/* Back to the caller's context; the cursor is as it is. */
+static void leave_context(void)
 {
-    cursor_on();
     if (swapped) {
         swap_context();
         swapped = 0;
     }
+}
+
+static void leave(void)
+{
+    cursor_on();
+    leave_context();
 }
 
 void e_reset_state(void)
@@ -202,7 +199,6 @@ static void clear_screen(void)
     memset(vmem + cell(0, 0), 0, (size_t)rows() * 40);
     for (int r = 0; r < rows(); r++)
         set_start(r, 1);
-    redraw_rows(0, rows() - 1);
     ROW = 0;
     COL = (uint8_t)lmargin();
 }
@@ -217,7 +213,6 @@ static void delete_rows(int first, int count)
     memmove(vmem + cell(first, 0), vmem + cell(first + count, 0), (size_t)(n - first - count) * 40);
     memset(vmem + cell(n - count, 0), 0, (size_t)count * 40);
     logmap_shift_up(first, count);
-    redraw_rows(first, n - 1);
 }
 
 /* Delete the logical line containing row r; returns how many rows went. */
@@ -238,7 +233,6 @@ static void insert_row(int r, int start)
     for (int i = n - 1; i > r; i--)
         set_start(i, is_start(i - 1));
     set_start(r, start);
-    redraw_rows(r, n - 1);
 }
 
 /* Moving below the bottom: the top logical line scrolls away (all of it). */
@@ -342,7 +336,6 @@ static void delete_char(void)
         vmem[cells[i]] = vmem[cells[i + 1]];
     if (n)
         vmem[cells[n - 1]] = 0;
-    redraw_rows(ROW, lline_last(ROW));
 }
 
 static void insert_char(void)
@@ -365,13 +358,12 @@ static void insert_char(void)
         vmem[cells[i]] = vmem[cells[i - 1]];
     if (n)
         vmem[cells[0]] = 0;
-    redraw_rows(ROW, lline_last(ROW));
 }
 
 static void wait_ssflag(void)
 {
     while (vmem[SSFLAG] && vmem[BRKKEY])
-        kbd_idle();
+        machine_idle();
     vmem[SSFLAG] = 0;
 }
 
@@ -463,7 +455,7 @@ int e_get_record(uint8_t *buf, int max, int *len)
         err = k_get(&c);
         if (err == K_WOULD_BLOCK) {         /* a 6502 program runs: come back later */
             input_active = 1;
-            leave();
+            leave_context();                /* the cursor stays on while we wait */
             return err;
         }
         cursor_off();

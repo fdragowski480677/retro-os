@@ -10,15 +10,12 @@
 #include "audio.h"
 #include "idt.h"
 #include "io.h"
-#include "keyboard.h"
-#include "memmap.h"
 #include "sound.h"
 
 #define PIT_HZ  1193182u
 #define DIV     1193u           /* PIT_HZ / 1000, rounded: 1000.15 interrupts a second */
 
 static volatile uint32_t ticks;
-static unsigned vbi_divider;
 static int use_tsc;
 static uint64_t tsc_start;
 static uint32_t tsc_khz;        /* time stamp counter ticks per millisecond */
@@ -114,10 +111,6 @@ static void timer_irq(struct regs *r)
     ticks++;
     sound_tick(ticks);
     audio_tick();
-    if (++vbi_divider == 20) {          /* BASIC's 50 Hz clock */
-        vbi_divider = 0;
-        memmap_vbi();
-    }
 }
 
 void timer_init(void)
@@ -128,11 +121,4 @@ void timer_init(void)
     if (invariant_tsc())
         calibrate_tsc();
     irq_install(0, timer_irq);
-}
-
-void delay_ms(uint32_t ms)
-{
-    uint32_t end = ticks + ms;
-    while ((int32_t)(ticks - end) < 0)
-        kbd_idle();
 }

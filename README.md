@@ -26,7 +26,7 @@ python3). No cross compiler and no nasm are needed.
 make            # -> build/os.img, a bootable 1 MiB disk image
 make run        # boot it in QEMU
 make run-sound  # ... with a Sound Blaster (make run-sound AUDIO=alsa etc.)
-make test       # 55 floating-point, 51 BASIC, 25 machine, 23+7 sound checks
+make test       # floating point, 51 BASIC, 30 machine, 37 BASIC-on-hardware, sound checks
 make shots      # screenshots of demo sessions, no QEMU needed
 ```
 
@@ -117,11 +117,14 @@ original game, is included (source in `samples/`).
 | `.CAR .ROM` | cartridges: standard 8K/16K and several bank-switched kinds |
 | `.BAS .LST` | BASIC programs (SAVEd / LISTed) |
 
-They run on an emulated 6502 with ANTIC, GTIA, POKEY and PIA: display lists
-and their interrupts, player/missile graphics and collisions, fine
-scrolling, POKEY timers. The OS entry points (CIO, SIO, the vertical blank,
-interrupt vectors) are a new implementation. F5 is RESET, Shift+F5 returns
-to BASIC with your program still there.
+They run on the same machine BASIC runs on, a 6502 with ANTIC, GTIA, POKEY
+and PIA: display lists and their interrupts, player/missile graphics and
+collisions, fine scrolling, POKEY timers. The program is a medium put into
+the machine, which is then switched off and on. With no BASIC (a `.XEX`, or
+a `.ATR` started with a plain letter) it boots like on a real 65XE; start an
+`.ATR` with SHIFT and a letter and a DOS disk boots to `READY`, where `DOS`
+goes to its menu. F5 is RESET, Shift+F5 (or the end of the program) brings
+BASIC back with your program still there.
 
 `tools/asm6502.py` assembles your own programs. Files in `games/` are not
 part of the repository.
@@ -191,14 +194,16 @@ the Atari has `@` on Shift+8. `PEEK(764)` returns real Atari key codes.
 | 57344 | the character set |
 
 `X=USR(58487)` is a cold start and `X=USR(58484)` a warm start, the way
-magazine listings did it.
+magazine listings did it. `USR(address, a, b ...)` runs your machine code,
+with the arguments on the stack as Atari BASIC pushes them (the count on
+top, then each argument's high and low byte), and the result in `$D4/$D5`.
+Hold OPTION while switching on (Shift+F5) and BASIC stays off.
 
 ### What is different from a real 65XE
 
-- The 6502 machine runs programs from the disk, not BASIC's machine code:
-  `USR()` returns 0 (only the cold/warm start addresses work).
-- In BASIC there are no player/missile graphics, display list interrupts or
-  fine scrolling, and changing the display list has no effect.
+- BASIC itself is not 6502 code: it runs in C inside a trap at the start of
+  its ROM. It spends the time a statement would take (one flat figure for
+  now), so timing loops are only roughly right.
 - Sound changes are placed to the scan line, not to the exact cycle, and
   GTIA's console speaker and two-tone mode are silent. Full sound needs a
   sound card: Intel HD Audio, AC'97 or a Sound Blaster; without one, the PC
@@ -218,8 +223,9 @@ BIOS loads sector 0 to 0x7C00 (16-bit real mode)
          ├─ int 13h  42h     load the kernel           -> 0x10000, then the disk pack -> 1 MiB
          ├─ int 10h  4F00h/4F01h/4F02h   VESA: the best mode (see below), or VGA 320x200
          ├─ A20, GDT, CR0.PE  32-bit protected mode
-         └─ kernel: interrupts, timer (1000 Hz, 50 Hz "vertical blank"), keyboard,
-            sound card, then the OS cold start and BASIC
+         └─ kernel: interrupts, timer (1000 Hz), keyboard, sound card, then the
+            65XE is switched on: the 6502 starts at the reset vector, the OS
+            cold start runs and starts BASIC like a cartridge
 ```
 
 The disk is: sector 0 the boot sector, 4 sectors of stage 2, the kernel, the
@@ -233,33 +239,36 @@ smaller screen. `BOOT_BPP=16 make` (and `BOOT_SCALE=2`) force a depth or limit
 the size, for cards that misbehave. Without VESA it uses VGA mode 13h. Direct
 colour has no palette: the picture is converted as it is written.
 
-The Atari's 64 KiB address space is an array in the kernel (`vmem`).
-Programs see RAM, the read-only BASIC and OS ROM areas and the hardware
-registers at the real addresses. The picture is drawn 2× or 3× on the
-screen with the border colour around it, like a TV picture. In the 8-bit
-modes the VGA palette entries 128-137 act as the GTIA colour registers, so
-`SETCOLOR` recolours the screen instantly, as on the Atari.
+There is one machine, and BASIC runs on it as well as the programs from the
+disk. The Atari's 64 KiB RAM is an array in the kernel (`vmem`); programs see
+it, the BASIC and OS ROM and the hardware registers at the real addresses,
+and `PEEK` and `POKE` go through the same bus as the 6502. ANTIC and GTIA
+draw the picture, 2x or 3x on the screen with the border colour around it,
+like a TV picture; BASIC's `GRAPHICS` only builds a display list and screen
+memory, and the vertical blank (in the OS ROM, run by the 6502) copies the
+colour and display list shadow registers to the chips.
+docs/DESIGN.md has the details.
 
 | file | what it is |
 |---|---|
 | `boot/boot.S`, `stage2.S` | boot sector, and the loader it starts: BIOS calls, kernel and pack, VESA mode, protected mode |
-| `kernel/atari.h`, `memmap.c` | the 65XE memory map, ROM, hardware registers, VBI |
-| `kernel/display.c` | ANTIC/GTIA: GRAPHICS 0-15, colours, character sets |
+| `kernel/atari.h`, `memmap.c` | the 65XE memory map and the RAM |
+| `kernel/display.c` | GRAPHICS 0-15: display lists and screen memory |
 | `kernel/editor.c` | E:, the screen editor |
 | `kernel/screen.c` | S:, PLOT/DRAWTO/fill/LOCATE |
 | `kernel/keyboard.c` | PC keys -> Atari key codes, K: |
-| `kernel/cio.c` | IOCBs and devices E: S: K: P: C: |
+| `kernel/cio.c` | CIO calls from C, and the handlers E: S: K: P: C: |
 | `kernel/sound.c` | POKEY registers: sends them to the synthesizer or the PC speaker |
 | `kernel/pokeysnd.c` | POKEY sound synthesis |
 | `kernel/audio.c` `hda.c` `ac97.c` `sb.c` `pci.c` | sound cards: Intel HD Audio, AC'97, Sound Blaster (and the PCI bus) |
 | `kernel/blk.h` `ata.c` | the boot disk through ATA, written only where allowed |
 | `kernel/cpu6502.c` `machine.c` `antic.c` | the 6502 machine: CPU, bus, POKEY/PIA, ANTIC/GTIA |
-| `kernel/xos.c` | the OS ROM the 6502 programs see |
+| `kernel/xos.c` | the OS ROM: reset, CIO, SIO, interrupts, booting |
 | `kernel/pack.c` `diskmenu.c` | drive D1: and the DOS menu |
 | `kernel/fp.c` | the BCD floating point package |
 | `kernel/bparse.c` `blist.c` `bexpr.c` `bexec.c` `bmem.c` | Atari BASIC |
 | `kernel/selftest.c` | the Self Test |
-| `kernel/idt.c` `isr.S` `timer.c` `kjmp.S` | interrupts, timer, RESET handling |
+| `kernel/kmain.c` `idt.c` `isr.S` `timer.c` `kjmp.S` | power on, PC interrupts, timer, setjmp |
 | `font/atascii.txt` | the character set as editable ASCII art |
 | `tools/asm6502.py`, `mkpack.py`, `mkimage.sh`, `qemu_shot.py` | assembler, disk pack and disk image builders, QEMU screenshots |
 | `tools/qemu_matrix.py` | tests of the real kernel on QEMU's PC hardware: cards, disks, video modes, keys |
@@ -275,7 +284,8 @@ build/sim @host/demo.txt shot.png
 The simulator types a script of keys (`{RET}`, `{BREAK}`, `{RESET}`,
 `{START}`, `{WAIT 50}`, ...) into the real OS and BASIC code. `host/test.sh`
 checks the text on the screen afterwards; `host/mtest.sh` does the same for
-6502 programs. With `RETRO_WAV=out.wav` set, the simulator records the
+6502 programs, and `host/utest.sh` for BASIC programs that use the hardware
+(`USR`, players, display lists and interrupts, handlers in `HATABS`). With `RETRO_WAV=out.wav` set, the simulator records the
 sound, and `host/stest.sh` measures its pitch. `host/sndtest.c` checks the
 synthesizer alone.
 

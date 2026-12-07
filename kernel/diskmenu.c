@@ -17,6 +17,17 @@
 
 #define PER_PAGE 16
 
+/* A key from K: through CIO (which waits for it); BREAK is an error. */
+static int key(uint8_t *c)
+{
+    cio_close(7);
+    int err = cio_open(7, 4, 0, (const uint8_t *)"K:", 2);
+    if (!err)
+        err = cio_get(7, c);
+    cio_close(7);
+    return err;
+}
+
 static void print(const char *s)
 {
     while (*s)
@@ -101,7 +112,7 @@ static void message(const char *s)
     print(s);
     print("\x9bPRESS A KEY");
     uint8_t c;
-    k_get(&c);
+    key(&c);
 }
 
 int disk_menu(char name[20])
@@ -111,7 +122,7 @@ int disk_menu(char name[20])
         int n = pack_count();
         show_page(first);
         uint8_t c;
-        if (k_get(&c) || c == 0x9B || c == 0x1B) {
+        if (key(&c) || c == 0x9B || c == 0x1B) {
             cio_put(0, 0x7D);
             return MENU_BASIC;
         }
@@ -134,11 +145,8 @@ int disk_menu(char name[20])
         }
         uint32_t len;
         const uint8_t *data = pack_data(i, &len);
-        int r = machine_run(pack_name(i), data, len);
-        cio_reset();                        /* BASIC's screen, GRAPHICS 0 */
-        if (r == MACHINE_POWER)
-            os_reset(2);                    /* switched off: BASIC starts afresh */
-        if (r < 0) {
+        /* with SHIFT, a DOS disk boots to BASIC's READY; does not return */
+        if (machine_run(pack_name(i), data, len, !strcmp(ext, "ATR") && kbd_shift()) < 0) {
             show_page(first);
             message("THAT IS NOT A PROGRAM.");
         }

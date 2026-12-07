@@ -4,7 +4,6 @@
 #include "machine.h"
 #include "arch.h"
 #include "io.h"
-#include "memmap.h"
 #include "pokey.h"
 #include "sound.h"
 #ifndef HOST_SIM
@@ -59,7 +58,6 @@ static const uint8_t keydef[192] = {
 #define K_HELP    17
 
 static int8_t code_for[128];                /* ATASCII -> key code (+$40 if shifted) */
-static volatile uint8_t last_code = 0xFF;
 static volatile int consol_keys;            /* bit 0 START, 1 SELECT, 2 OPTION */
 static volatile int stick_bits;             /* bit 0 up, 1 down, 2 left, 3 right */
 static volatile int fire, key_down, reset_request;
@@ -84,7 +82,6 @@ static void build_tables(void)
 
 int kbd_consol(void)    { return 7 & ~consol_keys; }
 int kbd_trigger(void)   { return fire; }
-uint8_t kbd_last_code(void) { return last_code; }
 int kbd_key_down(void)  { return key_down; }
 
 int kbd_stick(void)
@@ -102,25 +99,14 @@ const uint8_t *kbd_keydef(void)
 
 void kbd_break(void)
 {
-    if (machine_active)
-        machine_break();
-    else
-        vmem[BRKKEY] = 0;
+    machine_break();
 }
 
+/* A key typed (the script of the simulator): POKEY's queue, then the
+ * interrupt handler in the OS ROM, as for any key. */
 void kbd_press(int code)
 {
-    if (machine_active) {                   /* the 6502 OS handles it */
-        machine_key(code);
-        return;
-    }
-    if ((code & 0x3F) == 31 && (code & KEY_CTRL) && !(code & KEY_SHIFT)) {
-        vmem[SSFLAG] ^= 0xFF;               /* Ctrl+1: stop/start the screen */
-        return;
-    }
-    last_code = (uint8_t)code;
-    vmem[CH] = (uint8_t)code;
-    vmem[ATRACT] = 0;
+    machine_key(code);
 }
 
 int kbd_take_reset(void)
@@ -138,18 +124,26 @@ static int is_control(uint8_t c)            /* not affected by inverse video */
     return (b >= 0x1B && b <= 0x1F) || b >= 0x7D;
 }
 
+static int blocked;                         /* K: has nothing to give right now */
+
+int kbd_blocked(void)
+{
+    return blocked;
+}
+
 int k_get(uint8_t *out)
 {
     for (;;) {
-        while (vmem[CH] == 0xFF) {
+        if (vmem[CH] == 0xFF) {
             if (vmem[BRKKEY] == 0) {
                 vmem[BRKKEY] = 0x80;
+                blocked = 0;
                 return 128;
             }
-            if (machine_active)
-                return K_WOULD_BLOCK;
-            kbd_idle();
+            blocked = 1;
+            return K_WOULD_BLOCK;
         }
+        blocked = 0;
         uint8_t code = vmem[CH];
         vmem[CH] = 0xFF;
         if (!vmem[NOCLIK])
@@ -370,8 +364,7 @@ static void keyboard_irq(struct regs *r)
     }
     if (extended && sc == 0x1C) {           /* keypad Enter fires; it is Return in BASIC */
         kp_enter = down;
-        if (machine_active)
-            goto done;
+        goto done;
     }
     if (stick_bit(sc))
         stick_bits = down ? stick_bits | stick_bit(sc) : stick_bits & ~stick_bit(sc);
@@ -383,7 +376,7 @@ static void keyboard_irq(struct regs *r)
         held_code = -1;
     }
     key_down = held_sc != 0;
-    if (down && !(repeat && machine_active)) {
+    if (down && !repeat) {
         int shift = lshift || rshift, ctrl = lctrl || rctrl;
         held_code = -1;
         if (sc == 0x3F) {
@@ -392,14 +385,10 @@ static void keyboard_irq(struct regs *r)
         }
         else if (sc == 0x40) {
             held_code = K_HELP | (shift ? KEY_SHIFT : 0) | (ctrl ? KEY_CTRL : 0);
-            if (!machine_active)
-                vmem[HELPFG] = (uint8_t)held_code;
         } else if (sc == 0x41)
             kbd_break();                                    /* F7 = BREAK */
         else {
             held_code = translate(sc, shift, ctrl);
-            if (held_code >= 0 && !machine_active)
-                kbd_press(held_code);
         }
     }
 done:
@@ -505,21 +494,11 @@ int kbd_shift(void)
 {
     return lshift || rshift;
 }
-
-void kbd_idle(void)
-{
-    if (machine_active) {
-        machine_idle();
-        return;
-    }
-    cpu_sti_hlt();
-    memmap_service();
-    if (reset_request)
-        os_reset(kbd_take_reset());
-}
 #else
 /* host simulator: input comes from host/sim.c */
-int kbd_shift(void) { return 0; }
+static int shift_held;
+int kbd_shift(void) { return shift_held; }
+void sim_set_shift(int on) { shift_held = on; }
 int kbd_take_menu(void) { return 0; }
 int kbd_paused(void) { return 0; }
 int kbd_turbo(void) { return 0; }

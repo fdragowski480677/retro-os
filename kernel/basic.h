@@ -23,6 +23,11 @@
 void basic_cold(void) __attribute__((noreturn));
 void basic_warm(void) __attribute__((noreturn));
 
+/* The trap at the start of BASIC's ROM ($A000): the OS starts it like a
+ * cartridge. BASIC's C code runs inside the trap and never returns. */
+#define BASIC_TRAP_START 1
+void basic_trap(uint8_t n);
+
 /* ---- statement tokens ---- */
 enum {
     S_REM, S_DATA, S_INPUT, S_COLOR, S_LIST, S_ENTER, S_LET, S_IF, S_FOR,

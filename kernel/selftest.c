@@ -8,8 +8,8 @@
 #include "atari.h"
 #include "arch.h"
 #include "editor.h"
-#include "display.h"
 #include "keyboard.h"
+#include "machine.h"
 #include "memmap.h"
 #include "lib.h"
 
@@ -27,7 +27,6 @@ static void text(int row, int col, const char *s, int inverse)
     uint16_t a = (uint16_t)(peekw(SAVMSC) + row * 40 + col);
     for (; *s; s++, a++) {
         vmem[a] = (uint8_t)(to_internal((uint8_t)*s) | (inverse ? 0x80 : 0));
-        display_write(a);
     }
 }
 
@@ -43,9 +42,9 @@ static void screen(const char *title)
 {
     vmem[CRSINH] = 1;                       /* no cursor in the Self Test */
     e_open();
-    poke(COLOR2, 0x02);
-    poke(COLOR1, 0x0C);
-    poke(COLOR4, 0x92);
+    vmem[COLOR2] = 0x02;
+    vmem[COLOR1] = 0x0C;
+    vmem[COLOR4] = 0x92;
     text(1, (40 - (int)strlen(title)) / 2, title, 0);
 }
 
@@ -56,17 +55,17 @@ static int wait_console(void)
         int down = 7 & ~kbd_consol();
         if (down) {
             while (kbd_consol() != 7)
-                kbd_idle();
+                machine_idle();
             return down;
         }
-        kbd_idle();
+        machine_idle();
     }
 }
 
 static void tone(int pitch, int ms)
 {
-    poke(AUDF1, (uint8_t)pitch);
-    poke(AUDF1 + 1, pitch ? 0xA8 : 0);
+    bus_write(AUDF1, (uint8_t)pitch);
+    bus_write(AUDF1 + 1, pitch ? 0xA8 : 0);
     delay_ms((uint32_t)ms);
 }
 
@@ -133,14 +132,14 @@ static void keyboard_test(void)
                 }
             }
         }
-        kbd_idle();
+        machine_idle();
     }
 }
 
 void selftest_run(void)
 {
     int sel = 0;
-    poke(AUDCTL, 0);
+    bus_write(AUDCTL, 0);
     for (;;) {
         screen("SELF TEST");
         for (int i = 0; i < 4; i++) {

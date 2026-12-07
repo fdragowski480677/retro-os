@@ -5,7 +5,7 @@
  * work. Names follow the Atari OS manuals ("Mapping the Atari").
  *
  *   $0000-$00FF  page zero: OS ($00-$7F) and BASIC ($80-$FF) variables
- *   $0100-$01FF  6502 stack (unused here)
+ *   $0100-$01FF  6502 stack
  *   $0200-$047F  OS variables, IOCBs ($0340)
  *   $0480-$06FF  BASIC / user area, LBUFF ($0580)
  *   $0700-$9FFF  free RAM: BASIC program, then screen memory at the top
@@ -25,6 +25,7 @@ static inline void pokew_raw(uint16_t a, uint16_t v) { vmem[a] = (uint8_t)v; vme
 
 /* ---- page zero (OS) ---- */
 #define WARMST   0x08
+#define BOOTQ    0x09
 #define DOSVEC   0x0A
 #define APPMHI   0x0E   /* lowest address screen memory may use (BASIC's top) */
 #define BRKKEY   0x11   /* 0 = BREAK pressed */
@@ -63,6 +64,7 @@ static inline void pokew_raw(uint16_t a, uint16_t v) { vmem[a] = (uint8_t)v; vme
 /* ---- pages 2-3 ---- */
 #define SDMCTL   0x022F
 #define SDLSTL   0x0230
+#define GPRIOR   0x026F
 #define PADDL0   0x0270
 #define STICK0   0x0278
 #define PTRIG0   0x027C
@@ -96,6 +98,7 @@ static inline void pokew_raw(uint16_t a, uint16_t v) { vmem[a] = (uint8_t)v; vme
 #define FILDAT   0x02FD
 #define DSPFLG   0x02FE
 #define SSFLAG   0x02FF
+#define HATABS   0x031A   /* device handler table: 3 bytes per entry */
 #define IOCB0    0x0340   /* 8 x 16 bytes */
 #define LBUFF    0x0580
 

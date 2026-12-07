@@ -17,13 +17,10 @@ extern const struct bootinfo bootinfo;      /* linker.ld puts it at BOOTINFO_ADD
 
 /* The screen: 8 bits a pixel through the VGA palette, or direct colour (15,
  * 16, 24 or 32 bits), which has no palette: then pal32[] holds the pixel
- * for each palette index, and the pictures, which are made of indices, are
- * converted as they are written. (A colour register that changes later
- * only colours what is drawn after it, as the old, hardware-style display
- * code has no way to say what to redraw; the 6502 machine's picture, drawn
- * line by line from Atari colours, is not affected.) */
+ * for each of the 256 Atari colours, and the picture, which is made of Atari
+ * colour bytes, is converted as it is drawn. */
 static uint8_t *fb;
-static int pitch, width, height, scale, ox, oy;
+static int pitch, width, height;
 static int bytes = 1;                       /* bytes per pixel */
 static uint32_t pal32[256];
 static uint8_t red_size, red_pos, green_size, green_pos, blue_size, blue_pos;
@@ -67,51 +64,6 @@ static void store(uint8_t *p, uint32_t v)
     case 3: p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); break;
     default: *(four_pixels *)p = v; break;
     }
-}
-
-void video_init(void)
-{
-#ifdef HOST_SIM
-    fb = sim_framebuffer;
-    pitch = width = SIM_W;
-    height = SIM_H;
-#else
-    if (bootinfo.fb_addr) {
-        fb = (uint8_t *)bootinfo.fb_addr;
-        pitch = bootinfo.fb_pitch;
-        width = bootinfo.fb_width;
-        height = bootinfo.fb_height;
-        bytes = (bootinfo.fb_bpp + 7) / 8;
-        if (bytes < 1 || bytes > 4)
-            bytes = 1;
-        red_size = bootinfo.red_size;
-        red_pos = bootinfo.red_pos;
-        green_size = bootinfo.green_size;
-        green_pos = bootinfo.green_pos;
-        blue_size = bootinfo.blue_size;
-        blue_pos = bootinfo.blue_pos;
-        if (bytes > 1 && (!red_size || !green_size || !blue_size || red_size > 8 ||
-                          green_size > 8 || blue_size > 8))
-            bytes = 1;                      /* not a layout we understand: never mind the colours */
-    } else {
-        fb = (uint8_t *)0xA0000;
-        pitch = width = 320;
-        height = 200;
-    }
-#endif
-    scale = width / PF_W < height / PF_H ? width / PF_W : height / PF_H;
-    scale = scale < 1 ? 1 : scale > 3 ? 3 : scale;
-    ox = (width - PF_W * scale) / 2;
-    oy = (height - PF_H * scale) / 2;
-    for (int i = 0; i < 128; i++)
-        dac_set((uint8_t)i, atari_palette[i]);
-}
-
-void video_set_reg(uint8_t index, uint8_t atari_color)
-{
-    uint32_t flags = irq_save();
-    dac_set(index, atari_palette[atari_color >> 1]);
-    irq_restore(flags);
 }
 
 /* n pixels of one colour */
@@ -167,36 +119,7 @@ static void repeat_rows(uint8_t *dst, int n, int sc)
         memcpy(dst + k * pitch, dst, (size_t)n * (size_t)sc * (size_t)bytes);
 }
 
-void video_fill_border(void)
-{
-    int pw = PF_W * scale, ph = PF_H * scale;
-    fill_screen_rect(0, 0, width, oy, CR_BK);
-    fill_screen_rect(0, oy + ph, width, height - oy - ph, CR_BK);
-    fill_screen_rect(0, oy, ox, ph, CR_BK);
-    fill_screen_rect(ox + pw, oy, width - ox - pw, ph, CR_BK);
-}
-
-void video_span(int x, int y, const uint8_t *px, int n)
-{
-    if (y < 0 || y >= PF_H || x < 0 || x + n > PF_W)
-        return;
-    uint8_t *row = fb + (oy + y * scale) * pitch + (ox + x * scale) * bytes;
-    expand_row(row, px, n, scale);
-    repeat_rows(row, n, scale);
-}
-
-void video_fill(int x, int y, int w, int h, uint8_t c)
-{
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > PF_W) w = PF_W - x;
-    if (y + h > PF_H) h = PF_H - y;
-    if (w <= 0 || h <= 0)
-        return;
-    fill_screen_rect(ox + x * scale, oy + y * scale, w * scale, h * scale, c);
-}
-
-/* ---- the 6502 machine's picture ------------------------------------------ */
+/* ---- the picture ----------------------------------------------------------- */
 
 static int m_scale, m_ox, m_oy, m_w, m_h, m_cx, m_cy, m_border = -1;
 
@@ -205,7 +128,7 @@ static int m_scale, m_ox, m_oy, m_w, m_h, m_cx, m_cy, m_border = -1;
 static uint8_t shown[MACH_PIC_H][MACH_PIC_W] __attribute__((aligned(4)));
 static uint8_t shown_valid[MACH_PIC_H];
 
-void video_machine_begin(void)
+static void video_machine_begin(void)
 {
     uint32_t flags = irq_save();
     for (int i = 0; i < 256; i++)
@@ -262,13 +185,37 @@ void video_machine_border(uint8_t c)
     fill_screen_rect(m_ox + pw, m_oy, width - m_ox - pw, ph, c);
 }
 
-void video_machine_end(void)
+void video_init(void)
 {
-    uint32_t flags = irq_save();
-    for (int i = 0; i < 128; i++)
-        dac_set((uint8_t)i, atari_palette[i]);
-    irq_restore(flags);
-    m_border = -1;
+#ifdef HOST_SIM
+    fb = sim_framebuffer;
+    pitch = width = SIM_W;
+    height = SIM_H;
+#else
+    if (bootinfo.fb_addr) {
+        fb = (uint8_t *)bootinfo.fb_addr;
+        pitch = bootinfo.fb_pitch;
+        width = bootinfo.fb_width;
+        height = bootinfo.fb_height;
+        bytes = (bootinfo.fb_bpp + 7) / 8;
+        if (bytes < 1 || bytes > 4)
+            bytes = 1;
+        red_size = bootinfo.red_size;
+        red_pos = bootinfo.red_pos;
+        green_size = bootinfo.green_size;
+        green_pos = bootinfo.green_pos;
+        blue_size = bootinfo.blue_size;
+        blue_pos = bootinfo.blue_pos;
+        if (bytes > 1 && (!red_size || !green_size || !blue_size || red_size > 8 ||
+                          green_size > 8 || blue_size > 8))
+            bytes = 1;                      /* not a layout we understand: never mind the colours */
+    } else {
+        fb = (uint8_t *)0xA0000;
+        pitch = width = 320;
+        height = 200;
+    }
+#endif
+    video_machine_begin();
 }
 
 #ifndef HOST_SIM

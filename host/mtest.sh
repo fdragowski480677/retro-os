@@ -36,7 +36,7 @@ export RETRO_PACK=$D/test.pak
 #           F LISTING.LST  G SYSTEST.XEX  H XEGS.CAR
 
 run() {
-    "$SIM" "$1" "$OUT.png" >/dev/null 2>"$OUT.err" || { echo "FAIL (sim crashed): $1"; cat "$OUT.err"; return 1; }
+    timeout 60 "$SIM" "$1" "$OUT.png" >/dev/null 2>"$OUT.err" || { echo "FAIL (sim crashed or hung): $1"; cat "$OUT.err"; return 1; }
 }
 show() { sed 's/^/  | /' "$OUT.txt" | grep -v '^  | *$'; }
 check() {
@@ -50,7 +50,7 @@ check 'DOS{RET}'                                   'A  BOOT     ATR  BOOT DISK'
 check 'DOS{RET}G{WAIT 150}'                        'DONE 00 BAD'
 check 'DOS{RET}G{WAIT 150}'                        'OK POKEY TIMER IRQ'
 check 'DOS{RET}D{WAIT 10}X{WAIT 5}'                'KEY=X'
-check 'DOS{RET}D{WAIT 10}XY{WAIT 10}'              'LETTER: RUN IT'
+check 'DOS{RET}D{WAIT 10}XY{WAIT 10}'              'READY'     # the program ended: BASIC is back
 check 'DOS{RET}D{WAIT 10}XY{WAIT 10}{RET}'         'READY'
 check 'DOS{RET}E{WAIT 5}{STICK 13}{WAIT 3}'        'STICK 0D'
 check 'DOS{RET}E{WAIT 5}{TRIG 1}{WAIT 3}'          'TRIG 00'
@@ -78,7 +78,7 @@ check 'DOS{RET}A{WAIT 300}'                        'OS RUNS IN RAM'
 
 # C code that waits: the OS's interrupts and RESET go on
 check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{CTRL-1}{WAIT 20}' 'STOPPED'
-check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{RESET}{WAIT 30}'  'LETTER: RUN IT'
+check 'DOS{RET}B{WAIT 20}{CTRL-1}{WAIT 60}{RESET}{WAIT 30}'  'READY'
 
 # pixels: colour clock (.5 = its right half), scan line, Atari colour
 pixels() {

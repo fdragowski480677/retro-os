@@ -14,6 +14,8 @@
  *   {RET} {UP} {DOWN} {LEFT} {RIGHT} {CLR} {BS} {DEL} {INS} {DELLINE}
  *   {INSLINE} {TAB} {ESC} {INV} {CAPS} {CTRL-x}       keys
  *   {BREAK} {RESET} {COLD} {START} {SELECT} {OPTION} {HELP}
+ *   {COLD OPTION}  switch off and on with OPTION held (BASIC stays off)
+ *   {SHIFT-x}      the letter x typed with SHIFT held (SHIFT+letter in the disk menu)
  *   {WAIT n}   let n frames (1/50 s) pass, e.g. while a program runs
  *   {SNAP}     extra screenshot: shot-1.png, shot-2.png, ...
  *   {STICK n}  joystick 0 as STICK(0) reads it: 15 centre, 14 up, 13 down,
@@ -21,9 +23,11 @@
  *   {TRIG n}   fire button: 1 pressed, 0 released
  *
  * $RETRO_WAV names a .wav file to record the sound to.
- * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. While a 6502
- * program runs, the script goes on frame by frame; it should end with a
- * {WAIT n} to let the program run before the final screenshot.
+ * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. The machine runs
+ * for ever and the script goes on frame by frame: a key is typed when the
+ * last one has been taken. The simulator stops one frame after the script
+ * ends and BASIC (or the program) waits for a key, or right after a final
+ * {WAIT n}, which lets a program run before the last screenshot.
  */
 #include <setjmp.h>
 #include <stdio.h>
@@ -34,8 +38,6 @@
 #include "arch.h"
 #include "atari.h"
 #include "basic.h"
-#include "cio.h"
-#include "display.h"
 #include "keyboard.h"
 #include "machine.h"
 #include "memmap.h"
@@ -53,6 +55,7 @@ void sim_kbd_init(void);
 void sim_set_consol(int bits);
 void sim_set_stick(int bits, int trig);
 void sim_request_reset(int how);
+void sim_set_shift(int on);
 
 /* ---- fake hardware ------------------------------------------------------ */
 
@@ -80,7 +83,6 @@ uint8_t inb(uint16_t port)
 }
 
 static uint32_t fake_ms;
-static unsigned long statements;
 
 uint32_t timer_ticks(void) { return fake_ms; }
 uint32_t timer_us(void) { return fake_ms * 1000u; }
@@ -135,14 +137,6 @@ static void wav_frame(void)
         return;
     sound_pull(buf, sizeof buf);
     wav_bytes += (uint32_t)fwrite(buf, 1, sizeof buf, wav);
-}
-
-static void frame(void)                     /* one vertical blank */
-{
-    fake_ms += 20;
-    wav_frame();
-    memmap_vbi();
-    memmap_service();
 }
 
 /* ---- screenshots ---------------------------------------------------------- */
@@ -239,8 +233,7 @@ static char ascii_of(uint8_t code)
     return (ch >= 32 && ch < 123 && ch != 96) ? (char)ch : '?';
 }
 
-/* While a 6502 program runs: follow its display list and print every
- * ANTIC mode 2 line (text) found on it. */
+/* Follow the display list and print every ANTIC mode 2 line (text) on it. */
 static void write_text_machine(FILE *f)
 {
     uint16_t dl = peekw(0x0230), msc = 0;
@@ -289,28 +282,7 @@ static void write_text(const char *path)
         perror(path);
         exit(1);
     }
-    if (machine_active) {
-        write_text_machine(f);
-        fclose(f);
-        return;
-    }
-    uint16_t base = peekw(display_split() ? (vmem[SWPFLG] ? SAVMSC : TXTMSC) : SAVMSC);
-    int rows = display_mode() == 0 ? 24 : display_split() ? 4 : 0;
-    if (!rows)
-        fprintf(f, "(GRAPHICS %d, no text window)\n", display_mode());
-    for (int r = 0; r < rows; r++) {
-        char line[41];
-        int n = 0;
-        for (int c = 0; c < 40; c++) {
-            uint8_t code = vmem[(uint16_t)(base + r * 40 + c)] & 0x7F;
-            int ch = code < 64 ? code + 32 : code < 96 ? code - 64 : code;
-            line[c] = (ch >= 32 && ch < 123 && ch != 96) ? (char)ch : '?';
-            if (line[c] != ' ')
-                n = c + 1;
-        }
-        line[n] = 0;
-        fprintf(f, "%s\n", line);
-    }
+    write_text_machine(f);
     fclose(f);
 }
 
@@ -320,7 +292,6 @@ static int snap_count;
 static void snapshot(void)
 {
     char path[600];
-    memmap_service();
     if (snap_count == 0)
         snprintf(path, sizeof path, "%s", out_base);
     else
@@ -337,7 +308,7 @@ static void snapshot(void)
 /* ---- the scripted keyboard ---------------------------------------------- */
 
 static const char *script;
-static int wait_frames, consol_frames;
+static int wait_frames, consol_frames, shift_frames, last_was_wait;
 static int stick = 15, trig;
 
 static const struct { const char *name; int code; } keys[] = {
@@ -354,21 +325,23 @@ static void finish(void)
     exit(0);
 }
 
-/* Handle the next script item. Returns 1 if a key was typed. */
-static int next_event(void)
+/* Handle the next script item. A key is typed only if may_type. */
+static void next_event(int may_type)
 {
+    const char *start = script;
+    last_was_wait = 0;
     if (!*script)
-        finish();
+        return;
     int c = (uint8_t)*script++;
-    if (c == '\n') {
-        kbd_press(12);
-        return 1;
-    }
     if (c != '{') {
-        int code = kbd_code_for_char((uint8_t)c);
+        if (!may_type) {
+            script = start;
+            return;
+        }
+        int code = c == '\n' ? 12 : kbd_code_for_char((uint8_t)c);
         if (code >= 0)
             kbd_press(code);
-        return 1;
+        return;
     }
     const char *end = strchr(script, '}');
     if (!end) {
@@ -380,41 +353,54 @@ static int next_event(void)
     memcpy(tok, script, n);
     tok[n] = 0;
     script = end + 1;
+    int is_key = !strncmp(tok, "CTRL-", 5) || !strncmp(tok, "SHIFT-", 6);
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
+        if (!strcmp(tok, keys[i].name))
+            is_key = 1;
+    if (is_key && !may_type) {
+        script = start;
+        return;
+    }
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
         if (!strcmp(tok, keys[i].name)) {
             kbd_press(keys[i].code);
-            return 1;
+            return;
         }
     if (!strncmp(tok, "CTRL-", 5) && tok[5]) {
         int code = kbd_code_for_char((uint8_t)(tok[5] | 0x20));
         if (code < 0)
             code = kbd_code_for_char((uint8_t)tok[5]);
         kbd_press((code & 0x3F) | 0x80);
-        return 1;
+        return;
     }
-    if (!strncmp(tok, "WAIT ", 5)) { wait_frames = atoi(tok + 5); return 0; }
-    if (!strcmp(tok, "SNAP"))   { snapshot(); return 0; }
-    if (!strcmp(tok, "BREAK"))  { kbd_break(); return 0; }
+    if (!strncmp(tok, "WAIT ", 5)) { wait_frames = atoi(tok + 5); last_was_wait = 1; return; }
+    if (!strcmp(tok, "SNAP"))   { snapshot(); return; }
+    if (!strcmp(tok, "BREAK"))  { kbd_break(); return; }
     if (!strcmp(tok, "RESET") || !strcmp(tok, "COLD")) {
-        int how = tok[0] == 'R' ? 1 : 2;
-        if (machine_active) {               /* the machine handles its RESET key */
-            sim_request_reset(how);
-            return 0;
-        }
-        os_reset(how);
+        sim_request_reset(tok[0] == 'R' ? 1 : 2);
+        return;
+    }
+    if (!strcmp(tok, "COLD OPTION")) {      /* switched on with OPTION held down */
+        sim_set_consol(4);
+        consol_frames = 3;
+        sim_request_reset(2);
+        return;
+    }
+    if (!strncmp(tok, "SHIFT-", 6) && tok[6]) {   /* a letter typed with SHIFT held */
+        sim_set_shift(1);
+        shift_frames = 3;
+        kbd_press(kbd_code_for_char((uint8_t)(tok[6] | 0x20)));
+        return;
     }
     if (!strcmp(tok, "HELP")) {
-        if (machine_active)
-            kbd_press(17);
-        else
-            vmem[HELPFG] = 17;
-        return 0;
+        kbd_press(17);
+        return;
     }
-    if (!strncmp(tok, "STICK ", 6)) { stick = atoi(tok + 6) & 15; sim_set_stick(15 & ~stick, trig); return 0; }
-    if (!strncmp(tok, "TRIG ", 5))  { trig = atoi(tok + 5) != 0; sim_set_stick(15 & ~stick, trig); return 0; }
-    if (!strcmp(tok, "START"))  { sim_set_consol(1); consol_frames = 2; return 0; }
-    if (!strcmp(tok, "SELECT")) { sim_set_consol(2); consol_frames = 2; return 0; }
-    if (!strcmp(tok, "OPTION")) { sim_set_consol(4); consol_frames = 2; return 0; }
+    if (!strncmp(tok, "STICK ", 6)) { stick = atoi(tok + 6) & 15; sim_set_stick(15 & ~stick, trig); return; }
+    if (!strncmp(tok, "TRIG ", 5))  { trig = atoi(tok + 5) != 0; sim_set_stick(15 & ~stick, trig); return; }
+    if (!strcmp(tok, "START"))  { sim_set_consol(1); consol_frames = 2; return; }
+    if (!strcmp(tok, "SELECT")) { sim_set_consol(2); consol_frames = 2; return; }
+    if (!strcmp(tok, "OPTION")) { sim_set_consol(4); consol_frames = 2; return; }
     fprintf(stderr, "sim: unknown token {%s}\n", tok);
     exit(1);
 }
@@ -423,6 +409,8 @@ static int timers_running(void)
 {
     if (consol_frames && --consol_frames == 0)
         sim_set_consol(0);
+    if (shift_frames && --shift_frames == 0)
+        sim_set_shift(0);
     if (wait_frames > 0) {
         wait_frames--;
         return 1;
@@ -430,67 +418,29 @@ static int timers_running(void)
     return consol_frames > 0;
 }
 
-/* A 6502 program runs: one frame of the script. */
+/* The machine has drawn a frame: one frame of the script. */
 void sim_machine_frame(void)
 {
     static unsigned long frames;
+    static int stuck, end_frames, settled;
     fake_ms += 20;
     wav_frame();
     if (++frames > 500000UL) {
-        fprintf(stderr, "sim: 6502 program still running after 500000 frames\n");
+        fprintf(stderr, "sim: still running after 500000 frames\n");
         finish();
     }
     if (timers_running() || machine_key_pending())
         return;
-    next_event();
-}
-
-/* The OS is waiting (for a key, a console button, a delay...). */
-void kbd_idle(void)
-{
-    if (machine_active) {
-        machine_idle();
+    /* a key waits in CH until the program takes it: don't overwrite it
+     * (unless the program never will) */
+    if (!*script && (last_was_wait || kbd_blocked() || ++end_frames > 100000)) {
+        if (settled++)                      /* nothing more to type, and nothing going on: */
+            finish();                       /* one more frame, so the picture is complete */
         return;
     }
-    frame();
-    if (timers_running())
-        return;
-    next_event();
-}
-
-void delay_ms(uint32_t ms)
-{
-    for (; ms >= 20; ms -= 20) {
-        if (machine_active)
-            machine_idle();
-        else
-            frame();
-    }
-}
-
-static jmp_buf restart;
-
-void os_reset(int how)
-{
-    longjmp(restart, how == 1 ? 1 : 2);
-}
-
-/* Called before every BASIC statement: time passes (about 1000
- * statements a second, roughly a real 65XE), and keys typed "during" a
- * program arrive as on the real machine. */
-void os_check_reset(void)
-{
-    if (++statements % 20)
-        return;
-    frame();
-    if (statements > 20000000UL) {
-        fprintf(stderr, "sim: program still running after 20 million statements\n");
-        finish();
-    }
-    if (timers_running())
-        return;
-    if (vmem[CH] == 0xFF && vmem[BRKKEY] && *script)
-        next_event();                       /* at the end of the script, let it run */
+    settled = 0;
+    stuck = vmem[CH] == 0xFF ? 0 : stuck + 1;
+    next_event(!stuck || stuck > 200);
 }
 
 static char *read_file(const char *path)
@@ -528,14 +478,5 @@ int main(int argc, char **argv)
     sim_kbd_init();
     pack_init();
     video_init();
-    int how = setjmp(restart);              /* like kmain(): power on / RESET */
-    if (how == 1)
-        memmap_warm();
-    else
-        memmap_cold();
-    cio_reset();
-    if (how == 1)
-        basic_warm();
-    else
-        basic_cold();
+    machine_main();
 }

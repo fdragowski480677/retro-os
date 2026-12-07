@@ -8,7 +8,7 @@ OUT=${TMPDIR:-/tmp}/retro-os-test.$$
 pass=0 fail=0
 
 run() {
-    "$SIM" "$1" "$OUT.png" >/dev/null 2>"$OUT.err" || { echo "FAIL (sim crashed): $1"; cat "$OUT.err"; return 1; }
+    timeout 60 "$SIM" "$1" "$OUT.png" >/dev/null 2>"$OUT.err" || { echo "FAIL (sim crashed or hung): $1"; cat "$OUT.err"; return 1; }
 }
 
 show() { sed 's/^/  | /' "$OUT.txt" | grep -v '^  | $'; }

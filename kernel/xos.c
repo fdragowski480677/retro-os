@@ -15,6 +15,7 @@
 #include "xos.h"
 #include "antic.h"
 #include "atari.h"
+#include "basic.h"
 #include "cart.h"
 #include "cio.h"
 #include "cpu6502.h"
@@ -33,7 +34,6 @@ extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
 
 /* ---- OS variables not already in atari.h --------------------------------- */
 #define CASINI  0x02
-#define BOOTQ   0x09
 #define DOSINI  0x0C
 #define POKMSK  0x10
 #define RTCLOK  0x12
@@ -89,7 +89,6 @@ extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
 #define DBSECT  0x0241
 #define BOOTAD  0x0242
 #define COLDST  0x0244
-#define GPRIOR  0x026F
 #define PADDL0  0x0270
 #define STICK0  0x0278
 #define PTRIG0  0x027C
@@ -118,7 +117,6 @@ extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
 #define DBYTLO  0x0308
 #define DAUX1   0x030A
 #define DAUX2   0x030B
-#define HATABS  0x031A
 #define PUPBT1  0x033D
 #define IOCB    0x0340
 #define BASICF  0x03F8
@@ -127,7 +125,7 @@ extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
 
 /* ---- traps --------------------------------------------------------------- */
 enum {
-    T_COLD = 1, T_WARM, T_EXIT, T_BOOT, T_LOAD,
+    T_RESET = 1, T_COLDSV, T_WARMSV, T_EXIT, T_BOOT, T_LOAD,
     T_VBI1 = 0x10, T_VBI2, T_VBI3,
     T_IRQ = 0x18, T_KEYB, T_BRKKEY,
     T_CIO = 0x20, T_CIORET,
@@ -152,14 +150,22 @@ static const uint16_t fp_entry[FP_N] = {
 /* addresses of the ROM stubs, filled in by build_rom() */
 static uint16_t a_rti, a_plarti, a_rts, a_nmi, a_irq, a_irqdisp, a_keyb, a_brkkey;
 static uint16_t a_sysvbv, a_vbi2, a_vbi3, a_xitvbv, a_ciov, a_cioret, a_siov, a_dskinv;
-static uint16_t a_setvbv, a_reset, a_warm, a_loadret, a_bootret, a_exit;
+static uint16_t a_setvbv, a_reset, a_coldsv, a_warmsv, a_loadret, a_bootret, a_exit, a_idle;
 
-/* the program being run */
-static int media;
+/* the medium that is in (-1: none), and whether BASIC may start with it */
+static int media = -1;
 static const uint8_t *media_data;
 static uint32_t media_len;
-static uint16_t cart_flags_addr;            /* $BFFD when a cartridge is in */
+static int media_basic = 1;
 static int boot_phase;
+
+void xos_medium(int kind, const uint8_t *data, uint32_t len, int with_basic)
+{
+    media = kind;
+    media_data = data;
+    media_len = len;
+    media_basic = with_basic;
+}
 
 static uint16_t bus_w(uint16_t a)
 {
@@ -259,8 +265,11 @@ static void build_rom(void)
     a_siov = stub(T_SIO, 1);
     a_dskinv = stub(T_DSKINV, 1);
     a_setvbv = stub(T_SETVBV, 1);
-    a_reset = stub(T_COLD, 0);
-    a_warm = stub(T_WARM, 0);
+    a_reset = stub(T_RESET, 0);
+    a_coldsv = stub(T_COLDSV, 0);
+    a_warmsv = stub(T_WARMSV, 0);
+    a_idle = at;                            /* nothing to run: wait for RESET */
+    emit(0x4C); emit_w(a_idle);
     a_loadret = stub(T_LOAD, 0);
     a_bootret = stub(T_BOOT, 0);
     a_exit = stub(T_EXIT, 0);
@@ -290,11 +299,22 @@ static void build_rom(void)
                                        0xE474, 0xE477, 0xE47A, 0xE47D };
     const uint16_t vec_to[] = { a_rts, a_dskinv, a_ciov, a_siov, a_setvbv, a_sysvbv,
                                 a_xitvbv, a_rts, a_rts, a_rts, a_rts, a_exit,
-                                a_warm, a_reset, a_rts, a_rts };
+                                a_warmsv, a_coldsv, a_rts, a_rts };
     for (int i = 0; i < 16; i++)
         jmp_at(vec_at[i], vec_to[i]);
 
     xos_rom[0x3FF7] = 2;                    /* OS revision, like XL rev. 2 */
+
+    /* BASIC's ROM looks like a cartridge: start, init, flags at $BFFA... */
+    memset(basic_rom, 0, sizeof basic_rom);
+    basic_rom[0] = 0x02;                    /* the trap, then RTS (also the init) */
+    basic_rom[1] = BASIC_TRAP_START;
+    basic_rom[2] = 0x60;
+    basic_rom[0x1FFA] = 0x00;               /* $BFFA: start address $A000 */
+    basic_rom[0x1FFB] = 0xA0;
+    basic_rom[0x1FFD] = 0x04;               /* run the start address */
+    basic_rom[0x1FFE] = 0x02;               /* $BFFE: init = the RTS at $A002 */
+    basic_rom[0x1FFF] = 0xA0;
     at = 0xFFFA;
     emit_w(a_nmi);
     emit_w(a_reset);
@@ -306,8 +326,9 @@ static void build_rom(void)
 static void hatabs_init(void)
 {
     static const int order[] = { DEV_P, DEV_C, DEV_E, DEV_S, DEV_K, DEV_D };
-    int n = media == MEDIA_ATR ? 5 : 6;     /* a booted disk brings its own D: */
-    memset(vmem + HATABS, 0, 36);
+    /* a booted disk brings its own D:; with no files there is none at all */
+    int n = media == MEDIA_ATR || !pack_count() ? 5 : 6;
+    memset(vmem + HATABS, 0, 35);    /* up to $033C: PUPBT1 is next */
     for (int i = 0; i < n; i++) {
         vmem[HATABS + 3 * i] = (uint8_t)dev_letter[order[i]];
         pokew_raw((uint16_t)(HATABS + 3 * i + 1), dev_table[order[i]]);
@@ -327,15 +348,61 @@ static void shadows_to_hardware(void)
     bus_write(0xD01B, vmem[GPRIOR]);
 }
 
+static int basic_on(void)       { return !vmem[BASICF] && media != MEDIA_CAR; }
+static int cart_here(void)      { return media == MEDIA_CAR || basic_on(); }
+
+/* The values the OS sets in RAM at every start: colours, margins, the
+ * editor's tabs, the character set... */
+static void os_defaults(void)
+{
+    static const uint8_t colors[9] = { 0x00, 0x00, 0x00, 0x00,
+                                       0x28, 0xCA, 0x94, 0x46, 0x00 };
+    memcpy(vmem + PCOLR0, colors, sizeof colors);
+    vmem[RAMTOP] = vmem[RAMSIZ];
+    vmem[LMARGN] = 2;
+    vmem[RMARGN] = 39;
+    vmem[SHFLOK] = 0x40;                    /* the Atari powers up in caps */
+    vmem[INVFLG] = 0;
+    vmem[CRSINH] = 0;
+    vmem[NOCLIK] = 0;
+    vmem[HELPFG] = 0;
+    vmem[CHBAS] = FONT_ROM >> 8;
+    vmem[CHACT] = 2;
+    vmem[SDMCTL] = 0x22;
+    vmem[CH] = 0xFF;
+    vmem[BRKKEY] = 0x80;
+    vmem[SSFLAG] = 0;
+    vmem[DSPFLG] = 0;
+    vmem[ESCFLG] = 0;
+    vmem[ATRACT] = 0;
+    vmem[DRKMSK] = 0xFE;
+    vmem[COLRSH] = 0;
+    pokew_raw(APPMHI, 0);
+    for (int i = 0; i < 15; i++)
+        vmem[TABMAP + i] = 0x01;            /* tab stops at 7, 15, 23, ... */
+    for (int i = 0; i < 8; i++)
+        vmem[PADDL0 + i] = 228;
+    for (int i = 0; i < 4; i++) {
+        vmem[STICK0 + i] = 15;
+        vmem[PTRIG0 + i] = 1;
+        vmem[STRIG0 + i] = 1;
+    }
+}
+
 static void os_init(int cold)
 {
     if (cold) {
-        uint8_t top = 0xC0;
+        memset(vmem, 0, sizeof vmem);
+        /* BASIC is on unless the medium or the OPTION key says no */
+        int option = !(bus_read(0xD01F) & 4);
+        vmem[BASICF] = !media_basic || option;
+        uint8_t top = vmem[BASICF] ? 0xC0 : 0xA0;
         if (media == MEDIA_CAR)
             top = cart_start() >> 8;
         vmem[RAMSIZ] = top;
+        vmem[COLDST] = 1;                   /* until the start is done */
     }
-    memmap_warm();                          /* colours, margins, CHBAS, RAMTOP... */
+    os_defaults();
     vmem[WARMST] = cold ? 0 : 0xFF;
     pokew_raw(MEMLO, 0x0700);
     pokew_raw(VDSLST, a_rti);
@@ -368,29 +435,25 @@ static void os_init(int cold)
     vmem[PUPBT1] = 0x5C;
     vmem[PUPBT1 + 1] = 0x93;
     vmem[PUPBT1 + 2] = 0x25;
-    vmem[BASICF] = 1;                       /* BASIC is off */
     vmem[GINTLK] = media == MEDIA_CAR;
     if (cold) {
         pokew_raw(DOSVEC, a_exit);
         pokew_raw(DOSINI, a_rts);
         pokew_raw(CASINI, a_rts);
-        vmem[BOOTQ] = 0;
-        vmem[COLDST] = 0;
     }
     hatabs_init();
     for (int i = 0; i < 8; i++)
         vmem[IOCB + 16 * i] = 0xFF;
-    cio_reset();                            /* E: on IOCB #0, GRAPHICS 0 */
+    e_open();                               /* E: on IOCB #0, GRAPHICS 0 */
     vmem[IOCB + 0] = 6;                     /* HATABS offset of E: */
     vmem[IOCB + 1] = 1;
     vmem[IOCB + 10] = 0x0C;
     pokew_raw(IOCB + 6, bus_w(0xE406));     /* put vector, for fast output */
 
-    bus_write(0xD303, 0x3C);                /* PIA: port B all outputs, OS ROM on, */
-    bus_write(0xD301, 0xFF);                /* BASIC and self-test off */
-    bus_write(0xD303, 0x38);
-    bus_write(0xD301, 0xFF);
+    bus_write(0xD303, 0x38);                /* PIA: port B all outputs, OS ROM on, */
+    bus_write(0xD301, 0xFF);                /* self-test off, BASIC as chosen */
     bus_write(0xD303, 0x3C);
+    bus_write(0xD301, basic_on() ? 0xFD : 0xFF);
     bus_write(0xD302, 0x3C);                /* port A all inputs, motor off */
     bus_write(0xD20E, 0xC0);                /* IRQEN: BREAK and keyboard */
     bus_write(0xD20F, 0x03);                /* SKCTL */
@@ -718,24 +781,13 @@ static void cio_return(void)
     }
 }
 
-/* the handlers in C: E: S: K: P: C: (RETRO OS's own) and D: */
+/* The handlers in C: E: S: K: P: C: (cio.c) and D:. */
+#define WAIT_CYCLES 100             /* a handler that has nothing yet: try again after these */
+
 static void dev_trap(int dev, int op)
 {
-    int n = (cpu.x >> 4) & 7, err = 0;
-    if (dev == DEV_E && cio_device(n) != 'E')
-        n = 0;                              /* programs call E: without an IOCB in X */
+    int n = (cpu.x >> 4) & 7, err;
     uint8_t c = cpu.a;
-    uint8_t spec[64];
-    int len = 0;
-    if (op == OP_OPEN || op == OP_SPECIAL) {
-        uint16_t p = peekw(ICBALZ);
-        while (len < (int)sizeof spec) {
-            uint8_t b = bus_read((uint16_t)(p + len));
-            if (b == 0x9B || b == 0)
-                break;
-            spec[len++] = b;
-        }
-    }
     if (dev == DEV_D) {
         int st;
         switch (op) {
@@ -750,29 +802,19 @@ static void dev_trap(int dev, int op)
         set_y_status((uint8_t)st);
         return;
     }
+    char letter = dev_letter[dev];
     switch (op) {
-    case OP_OPEN:
-        err = cio_open(n, vmem[ICAX1Z], vmem[ICAX2Z], spec, len);
-        break;
-    case OP_CLOSE:
-        err = cio_close(n);
-        break;
-    case OP_GET:
-        err = cio_get(n, &c);
-        if (err == K_WOULD_BLOCK) {         /* no key yet: try again later */
-            cpu.pc = (uint16_t)(cpu.pc - 2);
-            return;
-        }
-        break;
-    case OP_PUT:
-        err = cio_put(n, c);
-        break;
-    case OP_STATUS:
-        err = cio_status(n);
-        break;
-    default:
-        err = cio_xio(n, vmem[ICCOMZ], vmem[ICAX1Z], vmem[ICAX2Z], spec, len);
-        break;
+    case OP_OPEN:   err = dev_open(letter, vmem[ICAX1Z], vmem[ICAX2Z]); break;
+    case OP_CLOSE:  err = dev_close(letter); break;
+    case OP_GET:    err = dev_get(letter, &c); break;
+    case OP_PUT:    err = dev_put(letter, c); break;
+    case OP_STATUS: err = dev_status(letter); break;
+    default:        err = dev_special(letter, vmem[ICCOMZ]); break;
+    }
+    if (err == K_WOULD_BLOCK) {             /* no key yet: the program's interrupts */
+        machine_spend(WAIT_CYCLES);         /* go on, and the trap is run again */
+        cpu.pc = (uint16_t)(cpu.pc - 2);
+        return;
     }
     cpu.a = c;
     set_y_status((uint8_t)(err ? err : 1));
@@ -841,14 +883,6 @@ static void vbi_stage2_work(void)
         vmem[PADDL0 + i] = bus_read((uint16_t)(0xD200 + (i & 3)));
     for (int i = 0; i < 4; i++)
         vmem[STRIG0 + i] = bus_read((uint16_t)(0xD010 + (i & 1)));
-}
-
-void xos_idle_vbi(void)
-{
-    vbi_stage1_clock();
-    tick_timer(0);
-    tick_timer(1);
-    vbi_stage2_work();
 }
 
 /* ---- keyboard ------------------------------------------------------------- */
@@ -1010,6 +1044,8 @@ static struct {
     uint16_t first_start;
 } xex;
 
+static void nothing_to_run(void);
+
 static int xex_byte(void)
 {
     uint8_t c;
@@ -1069,9 +1105,10 @@ static void xex_continue(void)
     if (!run)
         run = xex.first_start;
     if (!run) {
-        machine_stop(MACHINE_EXIT);
+        nothing_to_run();
         return;
     }
+    vmem[COLDST] = 0;                       /* the start is done */
     call6502(run, a_exit);
 }
 
@@ -1096,7 +1133,7 @@ static void start_atr(void)
 {
     uint8_t s1[512], sec[512];
     if (!disk_read(1, 1, s1)) {
-        machine_stop(MACHINE_EXIT);
+        nothing_to_run();
         return;
     }
     int nsec = s1[1] ? s1[1] : 256;
@@ -1115,9 +1152,23 @@ static void start_atr(void)
     call6502((uint16_t)(load + 6), a_bootret);
 }
 
+/* Nothing more to start: a medium is finished, with none in the machine
+ * waits for RESET (BASIC switched off with OPTION). */
+static void nothing_to_run(void)
+{
+    vmem[COLDST] = 0;                       /* the start is done */
+    if (media >= 0)
+        machine_stop(MACHINE_EXIT);
+    else
+        cpu.pc = a_idle;
+}
+
 static void start_car(void)
 {
-    cart_flags_addr = 0xBFFD;
+    if (!cart_here()) {
+        nothing_to_run();
+        return;
+    }
     boot_phase = 10;
     call6502(bus_w(0xBFFE), a_bootret);     /* JSR (CARTINI) */
 }
@@ -1127,7 +1178,7 @@ static void boot_continue(void)
     switch (boot_phase) {
     case 1:                                 /* boot code returned */
         if (cpu.p & FLAG_C) {               /* boot error */
-            machine_stop(MACHINE_EXIT);
+            nothing_to_run();
             return;
         }
         vmem[BOOTQ] |= 1;
@@ -1137,7 +1188,7 @@ static void boot_continue(void)
     case 2:
     case 22:
         vmem[COLDST] = 0;
-        if (media == MEDIA_CAR && (bus_read(0xBFFD) & 4)) {
+        if (cart_here() && (bus_read(0xBFFD) & 4)) {
             cpu.pc = bus_w(0xBFFA);
             return;
         }
@@ -1148,18 +1199,18 @@ static void boot_continue(void)
         if (bus_read(0xBFFD) & 4)
             cpu.pc = bus_w(0xBFFA);         /* JMP (CARTCS) */
         else
-            machine_stop(MACHINE_EXIT);
+            nothing_to_run();
         return;
     case 20:                                /* warm start: after DOSINI */
         boot_phase = 21;
-        if (media == MEDIA_CAR) {
+        if (cart_here()) {
             call6502(bus_w(0xBFFE), a_bootret);
             return;
         }
         /* fall through */
     case 21:
         boot_phase = 22;
-        if (media == MEDIA_CAR && (bus_read(0xBFFD) & 4)) {
+        if (cart_here() && (bus_read(0xBFFD) & 4)) {
             cpu.pc = bus_w(0xBFFA);
             return;
         }
@@ -1167,7 +1218,7 @@ static void boot_continue(void)
             cpu.pc = peekw(DOSVEC);
             return;
         }
-        machine_stop(MACHINE_EXIT);
+        nothing_to_run();
         return;
     }
 }
@@ -1196,43 +1247,47 @@ static void cpu_start_state(void)
     cpu.nmi_pending = 0;
 }
 
-void xos_power_on(int kind, const uint8_t *data, uint32_t len)
+/* Power on, before the chips are reset: the ROM images, empty RAM, the
+ * medium in its slot or drive. */
+void xos_power_on(void)
 {
-    media = kind;
-    media_data = data;
-    media_len = len;
     build_rom();
     memset(vmem, 0, 65536);
-    machine_hw_reset();
-    if (kind == MEDIA_CAR) {
-        if (!memcmp(data, "CART", 4))
-            cart_insert(data + 16, len - 16, data[7]);
+    cart_remove();
+    if (media == MEDIA_CAR) {
+        if (!memcmp(media_data, "CART", 4))
+            cart_insert(media_data + 16, media_len - 16, media_data[7]);
         else
-            cart_insert(data, len, len == 8192 ? 1 : 2);
+            cart_insert(media_data, media_len, media_len == 8192 ? 1 : 2);
     }
     disk_eject(1);
-    if (kind == MEDIA_ATR)
-        disk_mount(1, (uint8_t *)data, len);
-    os_init(1);
+    if (media == MEDIA_ATR)
+        disk_mount(1, (uint8_t *)media_data, media_len);
+}
+
+/* What the OS does after the CPU's RESET: like the XL/XE, it starts cold if
+ * the power-up bytes are not as it left them (or the last start did not
+ * finish), and warm otherwise. */
+static void reset_trap(void)
+{
     cpu_start_state();
-    switch (kind) {
+    int cold = vmem[PUPBT1] != 0x5C || vmem[PUPBT1 + 1] != 0x93 || vmem[PUPBT1 + 2] != 0x25 ||
+               vmem[COLDST];
+    memset(df, 0, sizeof df);
+    os_init(cold);
+    if (!cold) {
+        boot_phase = 20;
+        if (vmem[BOOTQ] & 1)
+            call6502(peekw(DOSINI), a_bootret);
+        else
+            boot_continue();
+        return;
+    }
+    switch (media) {
     case MEDIA_XEX: start_xex(); break;
     case MEDIA_ATR: start_atr(); break;
     default:        start_car(); break;
     }
-}
-
-void xos_warm(void)
-{
-    machine_hw_reset();
-    cpu_start_state();
-    memset(df, 0, sizeof df);
-    os_init(0);
-    boot_phase = 20;
-    if (vmem[BOOTQ] & 1)
-        call6502(peekw(DOSINI), a_bootret);
-    else
-        boot_continue();
 }
 
 /* ---- the trap dispatcher -------------------------------------------------- */
@@ -1248,12 +1303,14 @@ void xos_trap(uint8_t n)
         return;
     }
     switch (n) {
-    case T_COLD:
-        xos_power_on(media, media_data, media_len);
+    case T_RESET:
+        reset_trap();
         return;
-    case T_WARM:
-        xos_warm();
-        return;
+    case T_COLDSV:                          /* X=USR(58487): the power-up bytes go */
+        vmem[PUPBT1] = 0;
+        machine_reset(1);
+    case T_WARMSV:
+        machine_reset(1);
     case T_EXIT:
         machine_stop(MACHINE_EXIT);
         return;
