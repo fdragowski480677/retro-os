@@ -124,6 +124,25 @@ int cio_xio(int n, int cmd, uint8_t aux1, uint8_t aux2, const uint8_t *spec, int
     return call(n, (uint8_t)cmd, 0);
 }
 
+/* NOTE and POINT: the sector goes in AUX3/4, the byte in AUX5 */
+int cio_note(int n, unsigned *sector, unsigned *byte)
+{
+    int err = call(n, 38, 0);
+    *sector = vmem[IOCB(n) + 12] | vmem[IOCB(n) + 13] << 8;
+    *byte = vmem[IOCB(n) + 14];
+    return err;
+}
+
+int cio_point(int n, unsigned sector, unsigned byte)
+{
+    if (n < 0 || n > 7)
+        return ERR_BADIOCB;
+    vmem[IOCB(n) + 12] = (uint8_t)sector;
+    vmem[IOCB(n) + 13] = (uint8_t)(sector >> 8);
+    vmem[IOCB(n) + 14] = (uint8_t)byte;
+    return call(n, 37, 0);
+}
+
 /* ---- the handlers ----------------------------------------------------------- */
 
 /* The cassette: 64 KiB of "tape" that survives RESET (but not power-off). */

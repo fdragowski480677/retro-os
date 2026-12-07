@@ -27,6 +27,7 @@
 #include "memmap.h"
 #include "pack.h"
 #include "pokey.h"
+#include "dos.h"
 #include "sio.h"
 
 uint8_t xos_rom[0x4000];
@@ -323,11 +324,19 @@ static void build_rom(void)
 
 /* ---- OS initialisation ----------------------------------------------------- */
 
+static int any_disk(void)
+{
+    for (int u = 1; u <= 4; u++)
+        if (disk_present(u))
+            return 1;
+    return 0;
+}
+
 static void hatabs_init(void)
 {
     static const int order[] = { DEV_P, DEV_C, DEV_E, DEV_S, DEV_K, DEV_D };
     /* a booted disk brings its own D:; with no files there is none at all */
-    int n = media == MEDIA_ATR || !pack_count() ? 5 : 6;
+    int n = media == MEDIA_ATR || (!pack_count() && !any_disk()) ? 5 : 6;
     memset(vmem + HATABS, 0, 35);    /* up to $033C: PUPBT1 is next */
     for (int i = 0; i < n; i++) {
         vmem[HATABS + 3 * i] = (uint8_t)dev_letter[order[i]];
@@ -461,53 +470,45 @@ static void os_init(int cold)
     bus_write(0xD40E, 0x40);                /* NMIEN: vertical blank */
 }
 
-/* ---- the D: device for binary files: the files of the boot disk ---------- */
+/* ---- the D: device: dos.c; here the CIO side of it -------------------------- */
 
-static struct pack_file df[8];
-
-static int d_open(int n)
+/* the file name or XIO text the program pointed ICBAL at */
+static int spec_text(uint8_t *spec, int max)
 {
-    uint8_t spec[40];
-    char name[24];
     uint16_t p = peekw(ICBALZ);
     int len = 0;
-    while (len < (int)sizeof spec) {
+    while (len < max) {
         uint8_t b = bus_read((uint16_t)(p + len));
         if (b == 0x9B || b == 0)
             break;
         spec[len++] = b;
     }
-    pack_spec_name(spec, len, name, sizeof name);
-    return pack_open(&df[n], name, vmem[ICAX1Z]);
+    return len;
 }
 
-static int d_get(int n, uint8_t *c)
+static int d_status(int n)
 {
-    if (!df[n].open)
-        return 133;
-    return pack_getc(&df[n], c);
+    uint8_t st[4];
+    int err = dos_status(n, st);
+    for (int i = 0; i < 4; i++)
+        vmem[DVSTAT + i] = st[i];
+    return err;
 }
 
 static int d_special(int n)
 {
-    struct pack_file *f = &df[n];
-    switch (vmem[ICCOMZ]) {
-    case 37:                                /* POINT: AUX3/4 sector, AUX5 byte */
-        if (!f->open) return 133;
-        f->pos = (uint32_t)(peekw(ICAX3Z) * 125u + vmem[ICAX3Z + 2]);
-        if (f->pos > f->len) f->pos = f->len;
-        return 1;
-    case 38:                                /* NOTE */
-        if (!f->open) return 133;
-        pokew_raw(ICAX3Z, (uint16_t)(f->pos / 125));
-        vmem[ICAX3Z + 2] = (uint8_t)(f->pos % 125);
-        return 1;
-    case 254:
-    case 32: case 33: case 35: case 36:     /* format, rename, delete, (un)lock */
-        return 144;
-    default:
-        return 146;
-    }
+    /* AUX3-AUX5 are read from the IOCB itself, as DOS's file manager does:
+     * the zero-page copy of AUX5 is the channel number */
+    uint8_t spec[40], *aux = vmem + IOCB + 16 * n + 12;
+    int len = spec_text(spec, sizeof spec);
+    return dos_special(n, vmem[ICCOMZ], spec, len, aux);
+}
+
+static int d_open(int n)
+{
+    uint8_t spec[40];
+    int len = spec_text(spec, sizeof spec);
+    return dos_open(n, spec, len, vmem[ICAX1Z]);
 }
 
 /* ---- SIO ------------------------------------------------------------------- */
@@ -782,10 +783,10 @@ static void dev_trap(int dev, int op)
         int st;
         switch (op) {
         case OP_OPEN:    st = d_open(n); break;
-        case OP_CLOSE:   df[n].open = 0; st = 1; break;
-        case OP_GET:     st = d_get(n, &c); break;
-        case OP_PUT:     st = 135; break;
-        case OP_STATUS:  st = 1; break;
+        case OP_CLOSE:   st = dos_close(n); break;
+        case OP_GET:     st = dos_get(n, &c); break;
+        case OP_PUT:     st = dos_put(n, c); break;
+        case OP_STATUS:  st = d_status(n); break;
         default:         st = d_special(n); break;
         }
         cpu.a = c;
@@ -1039,7 +1040,7 @@ static void nothing_to_run(void);
 static int xex_byte(void)
 {
     uint8_t c;
-    return d_get(1, &c) == 1 ? c : -1;
+    return dos_get(1, &c) == 1 ? c : -1;
 }
 
 /* Binary load, like DOS: segments go to memory; an INITAD set by a segment
@@ -1089,7 +1090,7 @@ static void xex_continue(void)
             return;
         }
     }
-    df[1].open = 0;
+    dos_close(1);
     vmem[IOCB + 16] = 0xFF;
     uint16_t run = peekw(RUNAD);
     if (!run)
@@ -1105,10 +1106,8 @@ static void xex_continue(void)
 static void start_xex(void)
 {
     vmem[BOOTQ] = 1;                        /* as if DOS had been booted */
-    memset(df, 0, sizeof df);
-    df[1].open = 1;
-    df[1].p = media_data;
-    df[1].len = media_len;
+    dos_reset();
+    dos_open_data(1, media_data, media_len);
     vmem[IOCB + 16] = 15;                   /* IOCB #1: D:, read */
     vmem[IOCB + 16 + 1] = 1;
     vmem[IOCB + 16 + 2] = 7;
@@ -1263,7 +1262,7 @@ static void reset_trap(void)
     cpu_start_state();
     int cold = vmem[PUPBT1] != 0x5C || vmem[PUPBT1 + 1] != 0x93 || vmem[PUPBT1 + 2] != 0x25 ||
                vmem[COLDST];
-    memset(df, 0, sizeof df);
+    dos_reset();
     os_init(cold);
     if (!cold) {
         boot_phase = 20;

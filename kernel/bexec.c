@@ -911,11 +911,25 @@ static void statement(uint8_t s)
         store_uint(st ? (unsigned)st : 1);
         break;
     }
-    case S_NOTE:
-    case S_POINT: {
+    case S_NOTE: {                      /* NOTE #n,sector,byte */
         expect(T_HASH);
         int n = iocb_number();
-        basic_throw(cio_device(n) ? 146 : 133);
+        unsigned sector, byte;
+        comma();
+        io(cio_note(n, &sector, &byte));
+        store_uint(sector);
+        comma();
+        store_uint(byte);
+        break;
+    }
+    case S_POINT: {                     /* POINT #n,sector,byte */
+        expect(T_HASH);
+        int n = iocb_number();
+        comma();
+        a = eval_int(); comma();
+        b = eval_int();
+        io(cio_point(n, (unsigned)a, (unsigned)b));
+        break;
     }
     case S_XIO: {
         a = eval_int(); comma();

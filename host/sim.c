@@ -472,7 +472,7 @@ static char *read_file(const char *path)
 static void save_disks(void)
 {
     for (int u = 1; u <= 4; u++) {
-        char name[16];
+        char name[32];
         snprintf(name, sizeof name, "RETRO_D%d_SAVE", u);
         const char *path = getenv(name);
         uint32_t len;
@@ -488,7 +488,7 @@ static void save_disks(void)
 static void disks_init(void)
 {
     for (int u = 1; u <= 4; u++) {
-        char name[16];
+        char name[32];
         snprintf(name, sizeof name, "RETRO_D%d", u);
         const char *spec = getenv(name);
         if (!spec || !*spec)

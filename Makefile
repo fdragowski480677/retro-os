@@ -188,6 +188,7 @@ test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/
 	sh host/test.sh $(BUILD)/sim
 	sh host/mtest.sh $(BUILD)/sim
 	sh host/utest.sh $(BUILD)/sim
+	sh host/dtest.sh $(BUILD)/sim
 	sh host/stest.sh $(BUILD)/sim
 
 qemu-test: $(BUILD)/os.img

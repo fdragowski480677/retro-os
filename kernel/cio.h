@@ -28,6 +28,8 @@ int  cio_get(int n, uint8_t *c);
 int  cio_get_record(int n, uint8_t *buf, int max, int *len);   /* without the EOL */
 int  cio_status(int n);
 int  cio_xio(int n, int cmd, uint8_t aux1, uint8_t aux2, const uint8_t *spec, int len);
+int  cio_note(int n, unsigned *sector, unsigned *byte);        /* where the next byte is */
+int  cio_point(int n, unsigned sector, unsigned byte);          /* go there */
 int  cio_device(int n);                /* device letter, 0 if closed */
 
 /* the handlers in C: dev is 'E', 'S', 'K', 'P' or 'C' */

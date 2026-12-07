@@ -24,11 +24,6 @@ struct pack_file {
     uint32_t len, pos;
     int open;
 };
-/* "D1:NAME.EXT" (or "NAME.EXT") -> "NAME.EXT" in upper case */
-void pack_spec_name(const uint8_t *spec, int len, char *name, int max);
-/* aux1 as for OPEN: 4 read, 6 directory, 8 write. Returns 1 or an Atari
- * error: 170 file not found, 144 the disk is write protected. */
-int  pack_open(struct pack_file *f, const char *name, int aux1);
 int  pack_getc(struct pack_file *f, uint8_t *c);  /* 1, or 136 at the end */
 
 #endif
