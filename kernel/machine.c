@@ -13,6 +13,7 @@
 #include "gtia.h"
 #include "pia.h"
 #include "pokey.h"
+#include "sio.h"
 #include "xos.h"
 #include "atari.h"
 #include "arch.h"
@@ -172,6 +173,7 @@ void machine_hw_reset(void)
     antic_reset();
     gtia_reset();
     pokey_reset();
+    sio_reset();
     mapped_cart = -1;
     machine_map();
 }

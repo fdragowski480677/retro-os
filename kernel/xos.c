@@ -512,16 +512,6 @@ static int d_special(int n)
 
 /* ---- SIO ------------------------------------------------------------------- */
 
-static int sio_reply_len(const struct sio_req *r)
-{
-    switch (r->cmd) {
-    case 0x52: return disk_sector_size(r->dev - 0x30) == 128 || (r->aux1 | r->aux2 << 8) <= 3
-                      ? 128 : disk_sector_size(r->dev - 0x30);
-    case 0x53: return 4;
-    default:   return 128;
-    }
-}
-
 static uint8_t sio(void)
 {
     static uint8_t buf[65536];
@@ -539,7 +529,7 @@ static uint8_t sio(void)
         buf[i] = out ? bus_read((uint16_t)(at_ + i)) : 0;
     uint8_t st = sio_command_frame(&r);
     if (st == 1 && !out)
-        for (int i = 0; i < r.len && i < sio_reply_len(&r); i++)
+        for (int i = 0; i < r.len && i < r.got; i++)
             bus_write((uint16_t)(at_ + i), buf[i]);
     return st;
 }
@@ -1260,9 +1250,9 @@ void xos_power_on(void)
         else
             cart_insert(media_data, media_len, media_len == 8192 ? 1 : 2);
     }
-    disk_eject(1);
+    disk_eject_boot();
     if (media == MEDIA_ATR)
-        disk_mount(1, (uint8_t *)media_data, media_len);
+        disk_mount_boot((uint8_t *)media_data, media_len);
 }
 
 /* What the OS does after the CPU's RESET: like the XL/XE, it starts cold if

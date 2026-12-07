@@ -23,6 +23,10 @@
  *   {TRIG n}   fire button: 1 pressed, 0 released
  *
  * $RETRO_WAV names a .wav file to record the sound to.
+ * $RETRO_D1 ... $RETRO_D4 put a disk image (ATR or XFD file) in a drive, or
+ * "blank", "blank:ed", "blank:dd", "blank:512" an empty one; the image is
+ * kept in memory, and $RETRO_Dn_SAVE=file writes it (as an ATR or XFD) when
+ * the simulator ends.
  * $RETRO_PACK names a disk pack (tools/mkpack.py) for D1:. The machine runs
  * for ever and the script goes on frame by frame: a key is typed when the
  * last one has been taken. The simulator stops one frame after the script
@@ -42,6 +46,7 @@
 #include "machine.h"
 #include "memmap.h"
 #include "pack.h"
+#include "sio.h"
 #include "pokeysnd.h"
 #include "sound.h"
 #include "antic.h"
@@ -462,6 +467,59 @@ static char *read_file(const char *path)
     return buf;
 }
 
+/* ---- disk drives --------------------------------------------------------- */
+
+static void save_disks(void)
+{
+    for (int u = 1; u <= 4; u++) {
+        char name[16];
+        snprintf(name, sizeof name, "RETRO_D%d_SAVE", u);
+        const char *path = getenv(name);
+        uint32_t len;
+        const uint8_t *img = path ? disk_file(u, &len) : 0;
+        FILE *f = img ? fopen(path, "wb") : 0;
+        if (f) {
+            fwrite(img, 1, len, f);
+            fclose(f);
+        }
+    }
+}
+
+static void disks_init(void)
+{
+    for (int u = 1; u <= 4; u++) {
+        char name[16];
+        snprintf(name, sizeof name, "RETRO_D%d", u);
+        const char *spec = getenv(name);
+        if (!spec || !*spec)
+            continue;
+        int ok;
+        if (!strncmp(spec, "blank", 5)) {
+            int ed = !strcmp(spec + 5, ":ed"), dd = !strcmp(spec + 5, ":dd"), big = !strcmp(spec + 5, ":512");
+            ok = disk_mount_blank(u, big ? 512 : dd ? 256 : 128, ed ? 1040 : 720);
+        } else {
+            FILE *f = fopen(spec, "rb");
+            if (!f) {
+                perror(spec);
+                exit(1);
+            }
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            uint8_t *buf = malloc((size_t)n + 1);
+            if (fread(buf, 1, (size_t)n, f) != (size_t)n)
+                n = 0;
+            fclose(f);
+            ok = disk_mount(u, buf, (uint32_t)n);
+        }
+        if (!ok) {
+            fprintf(stderr, "%s: not a disk image\n", spec);
+            exit(1);
+        }
+    }
+    atexit(save_disks);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -477,6 +535,7 @@ int main(int argc, char **argv)
     wav_open();
     sim_kbd_init();
     pack_init();
+    disks_init();
     video_init();
     machine_main();
 }
