@@ -1156,6 +1156,7 @@ static void start_atr(void)
  * waits for RESET (BASIC switched off with OPTION). */
 static void nothing_to_run(void)
 {
+    vmem[COLDST] = 0;                       /* the start is done */
     if (media >= 0)
         machine_stop(MACHINE_EXIT);
     else

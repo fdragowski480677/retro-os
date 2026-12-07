@@ -17,12 +17,15 @@
 
 #define PER_PAGE 16
 
+/* A key from K: through CIO (which waits for it); BREAK is an error. */
 static int key(uint8_t *c)
 {
-    int r;
-    while ((r = k_get(c)) == K_WOULD_BLOCK)
-        machine_idle();
-    return r;
+    cio_close(7);
+    int err = cio_open(7, 4, 0, (const uint8_t *)"K:", 2);
+    if (!err)
+        err = cio_get(7, c);
+    cio_close(7);
+    return err;
 }
 
 static void print(const char *s)

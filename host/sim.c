@@ -417,7 +417,7 @@ static int timers_running(void)
 void sim_machine_frame(void)
 {
     static unsigned long frames;
-    static int stuck, end_frames;
+    static int stuck, end_frames, settled;
     fake_ms += 20;
     wav_frame();
     if (++frames > 500000UL) {
@@ -428,8 +428,12 @@ void sim_machine_frame(void)
         return;
     /* a key waits in CH until the program takes it: don't overwrite it
      * (unless the program never will) */
-    if (!*script && (last_was_wait || kbd_blocked() || ++end_frames > 100000))
-        finish();                           /* nothing more to type, and nothing going on */
+    if (!*script && (last_was_wait || kbd_blocked() || ++end_frames > 100000)) {
+        if (settled++)                      /* nothing more to type, and nothing going on: */
+            finish();                       /* one more frame, so the picture is complete */
+        return;
+    }
+    settled = 0;
     stuck = vmem[CH] == 0xFF ? 0 : stuck + 1;
     next_event(!stuck || stuck > 200);
 }

@@ -57,7 +57,7 @@ static void expect(const char *what, long got, long want)
 /* ---- the program ----------------------------------------------------------------- */
 
 enum { T_SPEND = 1, T_VBI, T_CALL, T_NESTED, T_INNER, T_LOST_IRQ, T_LOST_CALL, T_OUTER,
-       T_POPPER, T_AFTER, T_WAIT_RESET, T_STOP, T_END, T_RESET };
+       T_POPPER, T_AFTER, T_WAIT_RESET, T_STOP, T_END, T_RESET, T_AGAIN };
 #define STUB(t) (0xC000 + 4 * (t))          /* $02 nn RTS */
 
 static uint16_t at;
@@ -80,11 +80,12 @@ static void put(int n, const uint8_t *b)    { memcpy(vmem + at, b, (size_t)n); a
 #define POPS   0x3800       /* throws its own return address away */
 #define LOOP   0x3900
 #define STOPS  0x3A00
+#define BACK   0x3B00       /* jumps back to the trap T_AGAIN */
 
 static void build(void)
 {
     memset(xos_rom, 0, sizeof xos_rom);
-    for (int t = T_SPEND; t <= T_RESET; t++) {
+    for (int t = T_SPEND; t <= T_AGAIN; t++) {
         xos_rom[STUB(t) - 0xC000] = 0x02;
         xos_rom[STUB(t) - 0xC000 + 1] = (uint8_t)t;
         xos_rom[STUB(t) - 0xC000 + 2] = 0x60;
@@ -95,7 +96,7 @@ static void build(void)
     xos_rom[0x3FFE] = 0x00; xos_rom[0x3FFF] = 0x33;      /* IRQ: $3300 */
     at = MAIN;
     PUT(JSR(STUB(T_SPEND)), JSR(STUB(T_VBI)), JSR(STUB(T_CALL)), JSR(STUB(T_NESTED)),
-        JSR(STUB(T_LOST_IRQ)), JMP(MAIN));
+        JSR(STUB(T_AGAIN)), JSR(STUB(T_LOST_IRQ)), JMP(MAIN));
     at = VBI;    PUT(0x48, 0x8A, 0x48, 0xE6, 0x80, 0xA9, 0x55, 0xA2, 0x66, 0x68, 0xAA, 0x68, 0x40);
     at = SUB;    PUT(0xE6, 0x81, 0x60);
     at = VBI2;   PUT(0x48, 0x8A, 0x48, 0x98, 0x48, JSR(STUB(T_INNER)), 0xE6, 0x80,
@@ -110,10 +111,13 @@ static void build(void)
     at = POPS;   PUT(0x68, 0x68, 0x60);
     at = LOOP;   PUT(JMP(LOOP));
     at = STOPS;  PUT(JSR(STUB(T_END)), JMP(LOOP));
+    at = BACK;   PUT(JMP(STUB(T_AGAIN)));
 }
 
 static char *top_level;
-static int warm_starts, inner_level, popper_came_back, powered;
+static int warm_starts, inner_level, popper_came_back, powered, again;
+static char *again_level;
+static uint8_t again_s;
 
 static void set_vbi(uint16_t a, int on)
 {
@@ -211,6 +215,19 @@ void xos_trap(uint8_t n)
         reset_in = 3;
         machine_call(LOOP);
         expect("RESET gets out of an endless loop", 1, 0);
+        break;
+    case T_AGAIN:                               /* BASIC's trap, entered again by a JMP */
+        if (machine_nested())
+            machine_rerun((uint16_t)(pc - 2));
+        if (!again++) {
+            again_level = STACK_LEVEL();
+            again_s = s;
+        }
+        expect("entered again without growing the C stack", labs(STACK_LEVEL() - again_level) < 64, 1);
+        if (again < 100)
+            machine_call(BACK);
+        expect("the 100th time", again, 100);
+        cpu.s = again_s;                        /* the returns that never came */
         break;
     case T_END:                                 /* from inside a call inside a spend */
         expect("one warm start", warm_starts, 1);

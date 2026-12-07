@@ -7,7 +7,7 @@
 #   make debug      QEMU waits for gdb on :1234 (see README)
 #   make sim        build the host simulator (no QEMU needed)
 #   make shots      render screenshots of a few demo sessions into build/
-#   make test       floating point, BASIC, 6502 machine and sound tests
+#   make test       floating point, BASIC, 6502 machine, BASIC on the hardware and sound tests
 #   make cputest    the 6502 functional test (needs build/ext/6502_functional_test.bin)
 #   make clean
 
@@ -164,6 +164,7 @@ test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/
 	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim
 	sh host/mtest.sh $(BUILD)/sim
+	sh host/utest.sh $(BUILD)/sim
 	sh host/stest.sh $(BUILD)/sim
 
 clean:

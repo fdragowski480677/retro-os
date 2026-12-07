@@ -1101,7 +1101,8 @@ void basic_trap(uint8_t n)
     (void)n;
     if (machine_nested())                   /* JMP $A000 from inside other code: */
         machine_rerun((uint16_t)(cpu.pc - 2));  /* the C stack does not grow */
-    cpu.s = 0xFF;
+    cpu.s = 0xFF;                           /* like a start of the 6502 code: */
+    cpu.p &= (uint8_t)~(FLAG_I | FLAG_D);   /* interrupts on, binary mode */
     int cold = !vmem[WARMST];               /* the OS says: first start */
     vmem[WARMST] = 0xFF;
     if (cold)
