@@ -50,7 +50,7 @@ enum { F_OPEN = 1, F_DOS2 = 2, F_USED = 0x40, F_LOCKED = 0x20, F_DELETED = 0x80 
 
 /* ---- the open files ---------------------------------------------------------- */
 
-enum { K_NONE, K_DOS, K_PACK, K_TEXT };
+enum { K_NONE, K_DOS, K_STAGE, K_TEXT };      /* a DOS 2 file; a pack file being written; text in memory */
 
 struct dfile {
     uint8_t kind, mode, unit, entry;
@@ -58,13 +58,24 @@ struct dfile {
     uint16_t first, cur, next, nsect;
     uint8_t buf[128];
     struct pack_file pf;                /* a pack file, or text in memory */
+    uint8_t stage;                      /* K_STAGE: which buffer holds the file */
+    uint32_t slen, spos;
+    char pname[13];
 };
 static struct dfile ch[8];
-static uint8_t listing[8][ENTRIES * 20 + 24];   /* a line is 17 bytes */
+
+/* A file written to the pack is made in memory and put in the pack when it
+ * is closed, so the pack never holds a half-written file. */
+#define STAGE_MAX (256 * 1024)
+#define E_TOOMANY 161
+static uint8_t stage[2][STAGE_MAX];
+static uint8_t stage_busy[2];
+static uint8_t listing[8][PACK_MAX_FILES * 20 + 24];   /* a line is 17 bytes */
 
 void dos_reset(void)
 {
     memset(ch, 0, sizeof ch);
+    memset(stage_busy, 0, sizeof stage_busy);
 }
 
 /* ---- file names ------------------------------------------------------------- */
@@ -390,11 +401,16 @@ static void text_line(uint8_t *out, uint32_t *n, const char *name, unsigned sect
 
 static void text_end(uint8_t *out, uint32_t *n, unsigned free_sectors)
 {
-    if (free_sectors > 999)             /* enhanced density: four digits */
-        out[(*n)++] = (uint8_t)('0' + free_sectors / 1000 % 10);
-    out[(*n)++] = (uint8_t)('0' + free_sectors / 100 % 10);
-    out[(*n)++] = (uint8_t)('0' + free_sectors / 10 % 10);
-    out[(*n)++] = (uint8_t)('0' + free_sectors % 10);
+    char digits[12];
+    int d = 0;
+    do {
+        digits[d++] = (char)('0' + free_sectors % 10);
+        free_sectors /= 10;
+    } while (free_sectors);
+    for (int k = d; k < 3; k++)         /* at least three digits */
+        out[(*n)++] = '0';
+    while (d)
+        out[(*n)++] = (uint8_t)digits[--d];
     memcpy(out + *n, " FREE SECTORS\x9b", 14);
     *n += 14;
 }
@@ -523,6 +539,66 @@ static int open_dos(struct dfile *f, int n, const char *name, uint8_t aux1)
     return err ? err : 1;
 }
 
+/* ---- the pack: D1: with no disk in the drive ---------------------------------------------- */
+
+static int open_pack(struct dfile *f, int n, const char *name, uint8_t aux1)
+{
+    int mode = aux1 & 15, i;
+    f->mode = (uint8_t)mode;
+    if (mode == 6) {
+        uint8_t *out = listing[n];
+        uint32_t l = 0;
+        for (i = 0; i < pack_count(); i++) {
+            if (!pack_match(*name ? name : "*.*", pack_name(i)))
+                continue;
+            uint32_t sz;
+            pack_data(i, &sz);
+            text_line(out, &l, pack_name(i), (sz + DATA - 1) / DATA, pack_locked(i));
+        }
+        text_end(out, &l, pack_free() / DATA);
+        open_text(f, out, l);
+        return 1;
+    }
+    if (mode != 4 && mode != 8 && mode != 9 && mode != 12)
+        return E_BADCMD;
+    if (!valid_name(name, mode == 4))
+        return E_BADNAME;
+    i = pack_find(name);
+    if (mode == 4) {
+        if (i < 0)
+            return E_NOFILE;
+        f->pf.p = pack_data(i, &f->pf.len);
+        f->pf.pos = 0;
+        f->pf.open = 1;
+        f->kind = K_TEXT;
+        return 1;
+    }
+    if (i >= 0 && pack_locked(i))
+        return E_LOCKED;
+    if (i < 0 && mode != 8)
+        return E_NOFILE;
+    if (i < 0 && pack_count() >= PACK_MAX_FILES)
+        return E_DIRFULL;
+    int b = stage_busy[0] ? 1 : 0;
+    if (stage_busy[b])
+        return E_TOOMANY;
+    f->slen = 0;
+    if (i >= 0 && mode != 8) {          /* the old contents come along */
+        uint32_t len;
+        const uint8_t *old = pack_data(i, &len);
+        if (len > STAGE_MAX)
+            return E_FULL;
+        memcpy(stage[b], old, len);
+        f->slen = len;
+    }
+    stage_busy[b] = 1;
+    f->stage = (uint8_t)b;
+    f->spos = mode == 9 ? f->slen : 0;
+    f->kind = K_STAGE;
+    memcpy(f->pname, name, strlen(name) + 1);
+    return 1;
+}
+
 int dos_open_data(int n, const uint8_t *data, uint32_t len)
 {
     struct dfile *f = &ch[n & 7];
@@ -544,37 +620,9 @@ int dos_open(int n, const uint8_t *spec, int len, uint8_t aux1)
     f->unit = (uint8_t)unit;
     if (disk_present(unit))
         return open_dos(f, n & 7, name, aux1);
-    if (unit != 1 || !pack_count())
+    if (unit != 1 || !pack_present())
         return E_NODRIVE;
-    /* the pack: files to read */
-    f->kind = K_PACK;
-    f->mode = aux1 & 15;
-    if ((aux1 & 15) == 6) {
-        uint8_t *out = listing[n & 7];
-        uint32_t l = 0;
-        for (int i = 0; i < pack_count(); i++) {
-            if (!pack_match(*name ? name : "*.*", pack_name(i)))
-                continue;
-            uint32_t sz;
-            pack_data(i, &sz);
-            text_line(out, &l, pack_name(i), (sz + DATA - 1) / DATA, 0);
-        }
-        text_end(out, &l, 0);
-        open_text(f, out, l);
-        return 1;
-    }
-    if (aux1 & 8)
-        return E_DEVICE;
-    if (!valid_name(name, 1))
-        return E_BADNAME;
-    int i = pack_find(name);
-    if (i < 0)
-        return E_NOFILE;
-    f->pf.p = pack_data(i, &f->pf.len);
-    f->pf.pos = 0;
-    f->pf.open = 1;
-    f->kind = K_TEXT;
-    return 1;
+    return open_pack(f, n & 7, name, aux1);
 }
 
 /* ---- reading and writing -------------------------------------------------------------- */
@@ -586,6 +634,11 @@ int dos_get(int n, uint8_t *c)
     switch (f->kind) {
     case K_TEXT:
         return pack_getc(&f->pf, c);
+    case K_STAGE:
+        if (f->spos >= f->slen)
+            return E_EOF;
+        *c = stage[f->stage][f->spos++];
+        return 1;
     case K_DOS:
         break;
     default:
@@ -607,6 +660,15 @@ int dos_put(int n, uint8_t c)
     int err;
     if (f->kind == K_NONE)
         return E_NOTOPEN;
+    if (f->kind == K_STAGE) {
+        if (f->spos >= STAGE_MAX || (f->spos == f->slen && f->slen % 512 == 0 &&
+                                     f->slen + 512 > pack_free()))
+            return E_FULL;
+        stage[f->stage][f->spos++] = c;
+        if (f->spos > f->slen)
+            f->slen = f->spos;
+        return 1;
+    }
     if (f->kind != K_DOS || !f->writing)
         return E_DEVICE;
     /* in the middle of a file (update): on to the next sector */
@@ -653,6 +715,11 @@ int dos_close(int n)
             err = write_entry(f->unit, f->entry, e);
         }
     }
+    if (f->kind == K_STAGE) {
+        err = pack_save(f->pname, stage[f->stage], f->slen);
+        stage_busy[f->stage] = 0;
+        err = err == 1 ? 0 : err;
+    }
     memset(f, 0, sizeof *f);
     return err ? err : 1;
 }
@@ -676,16 +743,20 @@ static int note_point(struct dfile *f, int point, uint8_t aux[3])
     case K_NONE:
         return E_NOTOPEN;
     case K_TEXT:                        /* "sectors" of 125 bytes, as DOS would count them */
+    case K_STAGE: {
+        uint32_t *pos = f->kind == K_TEXT ? &f->pf.pos : &f->spos;
+        uint32_t len = f->kind == K_TEXT ? f->pf.len : f->slen;
         if (point) {
-            f->pf.pos = (uint32_t)((aux[0] | aux[1] << 8) * DATA + aux[2]);
-            if (f->pf.pos > f->pf.len)
-                f->pf.pos = f->pf.len;
+            *pos = (uint32_t)((aux[0] | aux[1] << 8) * DATA + aux[2]);
+            if (*pos > len)
+                *pos = len;
         } else {
-            aux[0] = (uint8_t)(f->pf.pos / DATA);
-            aux[1] = (uint8_t)(f->pf.pos / DATA >> 8);
-            aux[2] = (uint8_t)(f->pf.pos % DATA);
+            aux[0] = (uint8_t)(*pos / DATA);
+            aux[1] = (uint8_t)(*pos / DATA >> 8);
+            aux[2] = (uint8_t)(*pos % DATA);
         }
         return 1;
+    }
     case K_DOS:
         break;
     default:
@@ -799,6 +870,35 @@ static int change_files(int cmd, int unit, const char *pattern, const char *to)
     return done ? 1 : E_NOFILE;
 }
 
+/* the same for the pack; the files are picked out first, as the table shifts under us */
+static int change_pack(int cmd, const char *pattern, const char *to)
+{
+    static char picked[PACK_MAX_FILES][13];
+    int n = 0, err;
+    if (!valid_name(pattern, 1) || (cmd == 32 && !valid_name(to, 1)))
+        return E_BADNAME;
+    for (int i = 0; i < pack_count(); i++)
+        if (pack_match(pattern, pack_name(i)))
+            memcpy(picked[n++], pack_name(i), strlen(pack_name(i)) + 1);
+    for (int k = 0; k < n; k++) {
+        int i = pack_find(picked[k]);
+        char now[16];
+        if (cmd == 35 || cmd == 36) {
+            pack_lock(i, cmd == 35);
+        } else if (pack_locked(i)) {
+            return E_LOCKED;
+        } else if (cmd == 33) {
+            pack_delete(i);
+        } else {
+            if (!apply_mask(to, picked[k], now) || !valid_name(now, 0))
+                return E_BADNAME;
+            if (strcmp(now, picked[k]) && (err = pack_rename(i, now)) != 1)
+                return err;
+        }
+    }
+    return n ? 1 : E_NOFILE;
+}
+
 int dos_special(int n, uint8_t cmd, const uint8_t *spec, int len, uint8_t aux[3])
 {
     struct dfile *f = &ch[n & 7];
@@ -816,7 +916,7 @@ int dos_special(int n, uint8_t cmd, const uint8_t *spec, int len, uint8_t aux[3]
     if (unit < 1 || unit > 8)
         return E_BADDRIVE;
     if (!disk_present(unit))
-        return unit == 1 && pack_count() ? E_DEVICE : E_NODRIVE;
+        return unit == 1 && pack_present() ? (cmd == 254 ? E_DEVICE : change_pack(cmd, name, name2)) : E_NODRIVE;
     if (disk_sector_size(unit) != 128)
         return E_FORMAT;
     if (cmd == 254) {

@@ -11,6 +11,7 @@
 #include "cart.h"
 #include "cpu6502.h"
 #include "gtia.h"
+#include "pack.h"
 #include "pia.h"
 #include "pokey.h"
 #include "sio.h"
@@ -325,6 +326,7 @@ static void frame_end(void)
     if (r)
         machine_stop(MACHINE_POWER);
     pokey_frame();
+    pack_service();                     /* changes to the disk pack are written back */
 }
 
 static void step(void)

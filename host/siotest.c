@@ -31,7 +31,8 @@ void mach_schedule(int ev, uint32_t when, void (*fn)(void))
 
 void mach_cancel(int ev) { event[ev].fn = 0; }
 
-int pack_count(void) { return 1; }      /* there is a pack: D1: always answers */
+void pack_touch(const void *p, uint32_t len) { (void)p; (void)len; }
+int pack_present(void) { return 1; }    /* there is a pack: D1: always answers */
 
 static uint8_t got[2000];
 static uint32_t got_at[2000];

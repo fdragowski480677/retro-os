@@ -23,6 +23,8 @@
  *   {TRIG n}   fire button: 1 pressed, 0 released
  *
  * $RETRO_WAV names a .wav file to record the sound to.
+ * $RETRO_PACK_SAVE=1 lets files saved on D1: (the pack) be written back into
+ * the $RETRO_PACK file, as the kernel writes them to the boot disk.
  * $RETRO_D1 ... $RETRO_D4 put a disk image (ATR or XFD file) in a drive, or
  * "blank", "blank:ed", "blank:dd", "blank:512" an empty one; the image is
  * kept in memory, and $RETRO_Dn_SAVE=file writes it (as an ATR or XFD) when
@@ -45,6 +47,7 @@
 #include "keyboard.h"
 #include "machine.h"
 #include "memmap.h"
+#include "blk.h"
 #include "pack.h"
 #include "sio.h"
 #include "pokeysnd.h"
@@ -465,6 +468,42 @@ static char *read_file(const char *path)
     }
     fclose(f);
     return buf;
+}
+
+/* ---- the disk: the pack file, if it may be written ------------------------------ */
+
+static uint32_t allow_first, allow_count;
+
+int blk_ready(void)
+{
+    const char *save = getenv("RETRO_PACK_SAVE");
+    return save && *save == '1' && getenv("RETRO_PACK");
+}
+
+int blk_read(uint32_t lba, void *buf, unsigned sectors)
+{
+    FILE *f = blk_ready() ? fopen(getenv("RETRO_PACK"), "rb") : 0;
+    int ok = f && !fseek(f, (long)lba * 512, SEEK_SET) && fread(buf, 512, sectors, f) == sectors;
+    if (f)
+        fclose(f);
+    return ok;
+}
+
+int blk_write(uint32_t lba, const void *buf, unsigned sectors)
+{
+    if (!blk_ready() || lba < allow_first || lba + sectors > allow_first + allow_count)
+        return 0;
+    FILE *f = fopen(getenv("RETRO_PACK"), "r+b");
+    int ok = f && !fseek(f, (long)lba * 512, SEEK_SET) && fwrite(buf, 512, sectors, f) == sectors;
+    if (f)
+        fclose(f);
+    return ok;
+}
+
+void blk_allow(uint32_t first, uint32_t count)
+{
+    allow_first = first;
+    allow_count = count;
 }
 
 /* ---- disk drives --------------------------------------------------------- */

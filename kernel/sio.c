@@ -184,6 +184,7 @@ int disk_write(int unit, int s, const uint8_t *buf)
     if (off < 0 || d->protect)
         return 0;
     memcpy(d->img + off, buf, (size_t)size);
+    pack_touch(d->img + off, (uint32_t)size);      /* an image in the pack is saved with it */
     return size;
 }
 
@@ -198,7 +199,7 @@ enum { ST_CMD = 1, ST_DATA = 2, ST_WRITE = 4 };     /* error bits of the status 
  * drive is there and says so, but has no sectors to read. */
 static int drive_here(int unit)
 {
-    return slot(unit) || (unit == 1 && pack_count() > 0);
+    return slot(unit) || (unit == 1 && pack_present());
 }
 
 /* Is the command one this drive knows? If so, which way does data go, and
@@ -297,6 +298,7 @@ static uint8_t execute(int unit, uint8_t cmd, int sector, uint8_t *buf, int len)
             return 144;
         }
         memset(d->img, 0, d->bytes);
+        pack_touch(d->img, d->bytes);
         memset(buf, 0xFF, (size_t)len);  /* no bad sectors */
         d->err = 0;
         return 1;

@@ -100,8 +100,11 @@ $(BUILD)/games.pak: tools/mkpack.py $(SAMPLE_BINS) $(GAME_FILES)
 	$(PYTHON) tools/mkpack.py -o $@ $(SAMPLE_BINS) $(GAME_FILES)
 
 # ---- disk image: boot sector, kernel (whole sectors), disk pack ------------
-$(BUILD)/os.img: tools/mkimage.sh boot/boot.S boot/stage2.S boot/bootinfo.h $(BUILD)/kernel.bin $(BUILD)/games.pak
-	sh tools/mkimage.sh $(BUILD)/kernel.bin $(BUILD)/games.pak $@
+# Files saved on D1: while the system ran are kept in the image: they are
+# carried over into the pack of the new one (tools/mkpack.py --carry).
+$(BUILD)/os.img: tools/mkimage.sh tools/mkpack.py boot/boot.S boot/stage2.S boot/bootinfo.h $(BUILD)/kernel.bin $(BUILD)/games.pak
+	$(PYTHON) tools/mkpack.py -o $(BUILD)/final.pak --repack $(BUILD)/games.pak --carry $@
+	sh tools/mkimage.sh $(BUILD)/kernel.bin $(BUILD)/final.pak $@
 
 # ---- running --------------------------------------------------------------
 run: $(BUILD)/os.img
@@ -178,11 +181,17 @@ $(BUILD)/siotest: host/siotest.c kernel/sio.c $(wildcard kernel/*.h)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -DHOST_SIM -Ikernel -o $@ host/siotest.c kernel/lib.c
 
-test: $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/siotest $(BUILD)/cyctest $(BUILD)/coretest
+$(BUILD)/packtest: host/packtest.c kernel/pack.c $(wildcard kernel/*.h)
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -DHOST_SIM -Ikernel -Iboot -o $@ host/packtest.c kernel/lib.c
+
+test: $(BUILD)/packtest $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/siotest $(BUILD)/cyctest $(BUILD)/coretest
 	$(BUILD)/cyctest
 	$(BUILD)/coretest
 	$(BUILD)/pokeytest
 	$(BUILD)/siotest
+	sh host/ptest.sh $(BUILD)
 	$(BUILD)/sndtest
 	$(BUILD)/fptest
 	sh host/test.sh $(BUILD)/sim

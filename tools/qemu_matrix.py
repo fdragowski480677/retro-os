@@ -34,7 +34,7 @@ def assemble(src, name, pack_files):
 
 def make_image(files, tag, boot_bpp=None):
     pak, img = os.path.join(OUT, tag + '.pak'), os.path.join(OUT, tag + '.img')
-    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mkpack.py'), '-o', pak] + files,
+    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mkpack.py'), '-o', pak, '--free', '0'] + files,
                    check=True, stdout=subprocess.DEVNULL)
     env = dict(os.environ)
     if boot_bpp:
@@ -492,8 +492,8 @@ def blk_image():
     subprocess.run(['make', '-s', os.path.join('build', 'blktest.bin')], check=True, cwd=ROOT)
     os.makedirs(OUT, exist_ok=True)
     pak, img = os.path.join(OUT, 'empty.pak'), os.path.join(OUT, 'blk.img')
-    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mkpack.py'), '-o', pak], check=True,
-                   stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mkpack.py'), '-o', pak, '--free', '0'],
+                   check=True, stdout=subprocess.DEVNULL)
     subprocess.run(['sh', os.path.join(ROOT, 'tools/mkimage.sh'), os.path.join(BUILD, 'blktest.bin'),
                     pak, img], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
     return img

@@ -66,7 +66,7 @@ void kmain(void)
         }
     }
     /* where the boot loader says the disk pack starts: its header is there */
-    check(12, blk_read(bootinfo.pack_lba, a, 1) && !memcmp(a, "RETROPAK", 8) && bootinfo.pack_sectors == 1);
+    check(12, blk_read(bootinfo.pack_lba, a, 1) && !memcmp(a, "RETROPAK", 8) && bootinfo.pack_sectors > 0);
     blktest_done = 1;
     for (;;)
         __asm__ volatile ("cli; hlt");

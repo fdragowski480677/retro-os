@@ -69,7 +69,6 @@ check 'DOS{RET}G{WAIT 50}{COLD}{WAIT 20}'          'READY'
 check '10 ? "KEPT"{RET}DOS{RET}G{WAIT 50}{RESET}{WAIT 10}{RET}LIST{RET}' '10 ? "KEPT"'
 check 'DIM A$(20):OPEN #1,6,0,"D:*.CAR":INPUT #1,A$:? A${RET}' 'CART    CAR 066'
 check 'OPEN #1,4,0,"D:NOFILE":? "X"{RET}'          'ERROR-   170'
-check 'OPEN #1,8,0,"D:NEW":? "X"{RET}'             'ERROR-   144'
 
 # cycle by cycle: timing, DMA, interrupts, collisions, banking
 RETRO_PACK=$D/cycles.pak

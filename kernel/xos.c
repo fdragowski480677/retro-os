@@ -336,7 +336,7 @@ static void hatabs_init(void)
 {
     static const int order[] = { DEV_P, DEV_C, DEV_E, DEV_S, DEV_K, DEV_D };
     /* a booted disk brings its own D:; with no files there is none at all */
-    int n = media == MEDIA_ATR || (!pack_count() && !any_disk()) ? 5 : 6;
+    int n = media == MEDIA_ATR || (!pack_present() && !any_disk()) ? 5 : 6;
     memset(vmem + HATABS, 0, 35);    /* up to $033C: PUPBT1 is next */
     for (int i = 0; i < n; i++) {
         vmem[HATABS + 3 * i] = (uint8_t)dev_letter[order[i]];
