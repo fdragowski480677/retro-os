@@ -8,15 +8,25 @@
 #define MACHINE_H
 #include <stdint.h>
 
-extern int machine_active;
-
 enum { MACHINE_EXIT = 1,        /* the program went back to DOS */
        MACHINE_POWER = 2 };     /* Shift+F5: the computer was switched off */
 
-/* Run a program file until it exits. Returns MACHINE_EXIT/MACHINE_POWER,
- * or -1 if the file is not a kind of program the machine knows. RAM is
- * saved before and restored after, so a BASIC program survives. */
-int  machine_run(const char *name, const uint8_t *data, uint32_t len);
+/* The machine runs for ever: it is switched on, and the 6502 does the rest
+ * (xos.c is the OS in its ROM, which starts BASIC like a cartridge). */
+void machine_main(void) __attribute__((noreturn));
+
+/* Put a program medium in (.XEX/.COM, .ATR boot disk, .CAR/.ROM cartridge),
+ * save BASIC's RAM and switch off and on. with_basic: BASIC stays on (a DOS
+ * disk then boots to READY). Returns -1 if the file is not a kind of
+ * program the machine knows; otherwise it does not return. When the program
+ * ends (or Shift+F5), RAM comes back and BASIC starts again with its
+ * program kept. */
+int  machine_run(const char *name, const uint8_t *data, uint32_t len, int with_basic);
+
+void machine_reset(int how) __attribute__((noreturn));  /* 1 = RESET key, 2 = off and on */
+void machine_stop(int reason) __attribute__((noreturn)); /* the program is over: see machine_run() */
+int  machine_nested(void);        /* C code is waiting for 6502 code */
+void machine_rerun(uint16_t pc);  /* leave all C code and go on at pc */
 
 void machine_key(int code);       /* keyboard.c: an Atari key code */
 void machine_break(void);         /* the BREAK key */
@@ -26,12 +36,13 @@ void machine_idle(void);          /* C code waits: let a frame pass */
 /* For C code that runs inside a ROM trap (see docs/DESIGN.md). */
 void machine_spend(uint32_t cycles);    /* CPU cycles pass, interrupts are served */
 void machine_call(uint16_t addr);       /* a 6502 subroutine, until its RTS */
+void machine_call_with(uint16_t addr, const uint8_t *args, int n);  /* bytes pushed
+                                          * above the return address, in order */
 
 /* for the OS (xos.c) */
 uint8_t bus_read(uint16_t addr);
 void bus_write(uint16_t addr, uint8_t v);
 void machine_map(void);           /* the memory banking has changed */
-void machine_stop(int reason);
 void machine_hw_reset(void);
 extern uint8_t basic_rom[0x2000]; /* at $A000 when PORTB bit 1 is 0 */
 

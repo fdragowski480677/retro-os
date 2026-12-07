@@ -6,6 +6,7 @@
  * runs and put back when it exits, so the BASIC program survives. */
 #include "machine.h"
 #include "antic.h"
+#include "basic.h"
 #include "bus.h"
 #include "cart.h"
 #include "cpu6502.h"
@@ -23,9 +24,7 @@
 #include "video.h"
 #include "lib.h"
 
-int machine_active;
-
-static int running, exit_reason, ntsc;
+static int ntsc;
 static uint8_t saved_ram[65536];
 
 void machine_set_ntsc(int on) { ntsc = on; }
@@ -147,12 +146,17 @@ void bus_write(uint16_t a, uint8_t v)
     mach_io_write(a, v);
 }
 
-/* $02 nn: an OS trap, in the ROM or in a program's copy of it in RAM.
- * (BASIC's ROM, $A000-$BFFF, will have its own here.) Anywhere else it is
- * what it is on every 6502, an instruction that locks the chip up. */
+/* $02 nn: an OS trap, in the ROM or in a program's copy of it in RAM, or
+ * in BASIC's ROM when that is switched on. Anywhere else it is what it is
+ * on every 6502, an instruction that locks the chip up. */
 void cpu_trap(uint8_t n)
 {
     uint16_t at = (uint16_t)(cpu.pc - 2);
+    if (at >= 0xA000 && at < 0xC000 && !(pia_portb() & 2) && cart_start() >= 0xC000 &&
+        basic_rom[at - 0xA000] == 0x02 && basic_rom[at - 0xA000 + 1] == n) {
+        basic_trap(n);
+        return;
+    }
     if (at >= 0xC000 && (at < 0xD000 || at >= 0xD800) &&
         xos_rom[at - 0xC000] == 0x02 && xos_rom[at - 0xC000 + 1] == n) {
         xos_trap(n);
@@ -275,9 +279,10 @@ int  machine_key_pending(void) { return pokey_key_pending(); }
 
 /* ---- frames ----------------------------------------------------------------- */
 
-static kjmp_buf top;                        /* machine_run(), from anywhere */
-enum { TOP_WARM = 1, TOP_POWER, TOP_GO_ON };
+static kjmp_buf top;                        /* the main loop, reached from anywhere */
+enum { TOP_RESET = 1, TOP_POWER, TOP_GO_ON };
 static int frames_done;
+static int inserted;                        /* a program medium is in: BASIC's RAM is saved */
 
 #ifdef HOST_SIM
 void sim_machine_frame(void);
@@ -307,8 +312,10 @@ static void frame_end(void)
     video_machine_border(gtia_border);
     wait_frame();
     int r = kbd_take_reset();
+    if (r == 1)
+        klongjmp(top, TOP_RESET);
     if (r)
-        klongjmp(top, r == 1 ? TOP_WARM : TOP_POWER);
+        machine_stop(MACHINE_POWER);
     pokey_frame();
 }
 
@@ -319,10 +326,23 @@ static void step(void)
         frame_end();
 }
 
+/* The program is over (it went back to DOS, or Shift+F5). A medium is
+ * taken out and BASIC's RAM comes back for a warm start; with none in, a
+ * return to DOS is a RESET and Shift+F5 switches the machine off and on. */
 void machine_stop(int reason)
 {
-    running = 0;
-    exit_reason = reason;
+    if (inserted) {
+        inserted = 0;
+        memcpy(vmem, saved_ram, sizeof vmem);
+        xos_medium(-1, 0, 0, 1);
+        klongjmp(top, TOP_RESET);
+    }
+    klongjmp(top, reason == MACHINE_POWER ? TOP_POWER : TOP_RESET);
+}
+
+void machine_reset(int how)
+{
+    klongjmp(top, how == 1 ? TOP_RESET : TOP_POWER);
 }
 
 /* ---- C code that lets 6502 code run ------------------------------------------ */
@@ -355,8 +375,6 @@ static void run_back(uint16_t pc, uint8_t s)
     parked = &here;
     while (cpu.pc != here.pc || cpu.s != here.s) {
         step();
-        if (!running)
-            klongjmp(top, TOP_GO_ON);
         if ((int8_t)(cpu.s - here.s) > 0) {
             struct parked *p = here.outer;
             while (p && (int8_t)(cpu.s - p->s) > 0)
@@ -392,7 +410,8 @@ void machine_spend(uint32_t cycles)
     }
 }
 
-void machine_call(uint16_t addr)
+/* args are pushed above the return address, the last one first (USR()) */
+void machine_call_with(uint16_t addr, const uint8_t *args, int n)
 {
     if (depth >= MAX_DEPTH)
         return;
@@ -400,8 +419,15 @@ void machine_call(uint16_t addr)
     uint8_t s = cpu.s;
     cpu_push(ret >> 8);
     cpu_push(ret & 0xFF);
+    for (int i = 0; i < n; i++)
+        cpu_push(args[i]);
     cpu.pc = addr;
     run_back(pc, s);
+}
+
+void machine_call(uint16_t addr)
+{
+    machine_call_with(addr, 0, 0);
 }
 
 /* C code of the OS (the screen editor waiting for Ctrl+1, the printer...)
@@ -413,41 +439,60 @@ void machine_idle(void)
         machine_spend(16);
 }
 
-int machine_run(const char *name, const uint8_t *data, uint32_t len)
+void delay_ms(uint32_t ms)
+{
+    machine_spend(ms * 1773);
+}
+
+/* Is C code waiting for 6502 code at the moment? A trap that must not
+ * grow the C stack (BASIC's, entered again by JMP $A000) leaves it first. */
+int machine_nested(void)
+{
+    return depth;
+}
+
+void machine_rerun(uint16_t pc)
+{
+    cpu.pc = pc;
+    klongjmp(top, TOP_GO_ON);
+}
+
+/* Put a program medium in and switch the machine off and on. Does not
+ * return: the power-on sequence starts the program like a real one would,
+ * and when it ends machine_stop() brings BASIC back. */
+int machine_run(const char *name, const uint8_t *data, uint32_t len, int with_basic)
 {
     int kind = xos_media_kind(name, data, len);
     if (kind < 0)
         return -1;
-    memcpy(saved_ram, vmem, sizeof vmem);
-    machine_active = 1;
-    running = 1;
-    exit_reason = MACHINE_EXIT;
-    parked = 0;
-    depth = 0;
-    cart_remove();
-    find_event();
-    machine_hw_reset();
-    sound_reset();
-    video_machine_begin();
-    frames_done = antic_frames;
-    xos_power_on(kind, data, len);
+    if (!inserted)
+        memcpy(saved_ram, vmem, sizeof vmem);
+    inserted = 1;
+    xos_medium(kind, data, len, with_basic);
+    klongjmp(top, TOP_POWER);
+}
 
+/* The 65XE for ever. The first lines are power on and RESET: the chips are
+ * reset and the CPU starts at the address in $FFFC, where the OS takes over. */
+void machine_main(void)
+{
     int r = ksetjmp(top);
     parked = 0;
     depth = 0;
     cpu.service = 0;
-    if (r == TOP_WARM)
-        xos_warm();
-    else if (r == TOP_POWER)
-        machine_stop(MACHINE_POWER);
-    machine_map();
-    while (running)
+    if (r == 0 || r == TOP_POWER) {
+        for (int i = 0; i < EV_COUNT; i++)
+            mach_cancel(i);
+        cart_remove();
+        xos_power_on();
+        sound_reset();
+    }
+    if (r != TOP_GO_ON) {
+        machine_hw_reset();
+        cpu_reset();
+    }
+    find_event();
+    frames_done = antic_frames;
+    for (;;)
         step();
-
-    sound_reset();
-    machine_active = 0;
-    cart_remove();
-    memcpy(vmem, saved_ram, sizeof vmem);
-    video_machine_end();
-    return exit_reason;
 }

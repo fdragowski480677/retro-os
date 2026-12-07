@@ -26,10 +26,6 @@ uint32_t timer_ticks(void)                { return ms; }
 void outb(uint16_t port, uint8_t v)       { (void)port; (void)v; }
 uint8_t inb(uint16_t port)                { (void)port; return 0; }
 void kbd_update_leds(void)                {}
-void kbd_idle(void)                       { machine_idle(); }
-void delay_ms(uint32_t t)                 { (void)t; }
-void os_reset(int how)                    { (void)how; exit(1); }
-void os_check_reset(void)                 {}
 
 static int frames, reset_in = -1;
 void sim_machine_frame(void)
@@ -61,7 +57,7 @@ static void expect(const char *what, long got, long want)
 /* ---- the program ----------------------------------------------------------------- */
 
 enum { T_SPEND = 1, T_VBI, T_CALL, T_NESTED, T_INNER, T_LOST_IRQ, T_LOST_CALL, T_OUTER,
-       T_POPPER, T_AFTER, T_WAIT_RESET, T_STOP, T_END };
+       T_POPPER, T_AFTER, T_WAIT_RESET, T_STOP, T_END, T_RESET };
 #define STUB(t) (0xC000 + 4 * (t))          /* $02 nn RTS */
 
 static uint16_t at;
@@ -88,12 +84,13 @@ static void put(int n, const uint8_t *b)    { memcpy(vmem + at, b, (size_t)n); a
 static void build(void)
 {
     memset(xos_rom, 0, sizeof xos_rom);
-    for (int t = T_SPEND; t <= T_END; t++) {
+    for (int t = T_SPEND; t <= T_RESET; t++) {
         xos_rom[STUB(t) - 0xC000] = 0x02;
         xos_rom[STUB(t) - 0xC000 + 1] = (uint8_t)t;
         xos_rom[STUB(t) - 0xC000 + 2] = 0x60;
     }
     xos_rom[0x3FFA] = 0x00; xos_rom[0x3FFB] = 0xC1;      /* NMI: JMP ($0222) */
+    xos_rom[0x3FFC] = STUB(T_RESET) & 0xFF; xos_rom[0x3FFD] = STUB(T_RESET) >> 8;
     xos_rom[0x0100] = 0x6C; xos_rom[0x0101] = 0x22; xos_rom[0x0102] = 0x02;
     xos_rom[0x3FFE] = 0x00; xos_rom[0x3FFF] = 0x33;      /* IRQ: $3300 */
     at = MAIN;
@@ -116,7 +113,7 @@ static void build(void)
 }
 
 static char *top_level;
-static int warm_starts, inner_level, popper_came_back;
+static int warm_starts, inner_level, popper_came_back, powered;
 
 static void set_vbi(uint16_t a, int on)
 {
@@ -215,8 +212,23 @@ void xos_trap(uint8_t n)
         machine_call(LOOP);
         expect("RESET gets out of an endless loop", 1, 0);
         break;
-    case T_END:
-        machine_stop(MACHINE_EXIT);
+    case T_END:                                 /* from inside a call inside a spend */
+        expect("one warm start", warm_starts, 1);
+        printf("coretest: %d checks, %d failed\n", checks, bad);
+        exit(bad != 0);
+    case T_RESET:
+        if (!powered) {                         /* power on */
+            powered = 1;
+            cpu.s = 0xFF;
+            cpu.pc = MAIN;
+            break;
+        }
+        warm_starts++;
+        expect("after RESET the C code is gone", labs(STACK_LEVEL() - top_level) < 1024, 1);
+        cpu.s = 0xFF;
+        cpu.pc = LOOP;
+        machine_call(STOPS);
+        expect("the end is reached", 1, 0);
         break;
     default:
         expect("unknown trap", n, 0);
@@ -230,36 +242,20 @@ int xos_media_kind(const char *name, const uint8_t *data, uint32_t len)
     return 0;
 }
 
-void xos_power_on(int kind, const uint8_t *data, uint32_t len)
+void xos_medium(int kind, const uint8_t *data, uint32_t len, int with_basic)
 {
-    (void)kind; (void)data; (void)len;
-    memset(vmem, 0, 65536);
-    build();
-    machine_hw_reset();
-    cpu_reset();
-    cpu.s = 0xFF;
-    cpu.pc = MAIN;
+    (void)kind; (void)data; (void)len; (void)with_basic;
 }
 
-void xos_warm(void)
+void xos_power_on(void)
 {
-    warm_starts++;
-    expect("after RESET the C code is gone", labs(STACK_LEVEL() - top_level) < 1024, 1);
-    machine_hw_reset();
-    cpu.s = 0xFF;
-    cpu.pc = LOOP;
-    /* the machine is switched off from inside a call inside a spend */
-    machine_call(STOPS);
-    expect("machine_stop() ends nested calls", 1, 0);
+    memset(vmem, 0, 65536);
+    build();
 }
 
 int main(void)
 {
     sim_kbd_init();
     video_init();
-    int r = machine_run("X", (const uint8_t *)"", 0);
-    expect("machine_run() returns", r, MACHINE_EXIT);
-    expect("one warm start", warm_starts, 1);
-    printf("coretest: %d checks, %d failed\n", checks, bad);
-    return bad != 0;
+    machine_main();
 }

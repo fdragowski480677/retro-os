@@ -1,22 +1,18 @@
-/* kmain.c - power on, RESET and the hand-over to BASIC.
+/* kmain.c - power on.
  *
- * Like a 65XE with no disk drive: the OS initialises itself, opens the
- * screen editor and starts the built-in BASIC, which prints READY.
- * RESET (F5) keeps the BASIC program; Shift+F5 is like switching the
- * computer off and on again. */
+ * The PC's hardware is set up and then the 65XE is switched on: the 6502
+ * starts at the reset vector, the OS in its ROM initialises itself and
+ * starts the built-in BASIC like a cartridge, which prints READY. RESET
+ * (F5) keeps the BASIC program; Shift+F5 is like switching the computer
+ * off and on again. */
 #include "arch.h"
-#include "basic.h"
-#include "cio.h"
 #include "idt.h"
 #include "io.h"
-#include "kjmp.h"
 #include "keyboard.h"
-#include "memmap.h"
+#include "machine.h"
 #include "pack.h"
 #include "sb.h"
 #include "video.h"
-
-static kjmp_buf restart;
 
 static void fpu_init(void)
 {
@@ -38,28 +34,5 @@ void kmain(void)
     pack_init();                        /* the program files of D1: */
     sb_init();
     cpu_sti();
-
-    int how = ksetjmp(restart);         /* 0 = power on, 1 = RESET, 2 = cold start */
-    cpu_sti();
-    if (how == 1)
-        memmap_warm();
-    else
-        memmap_cold();
-    cio_reset();                        /* IOCB #0 = E:, GRAPHICS 0 */
-    if (how == 1)
-        basic_warm();
-    else
-        basic_cold();
-}
-
-void os_reset(int how)
-{
-    klongjmp(restart, how == 1 ? 1 : 2);
-}
-
-void os_check_reset(void)
-{
-    int r = kbd_take_reset();
-    if (r)
-        os_reset(r);
+    machine_main();
 }

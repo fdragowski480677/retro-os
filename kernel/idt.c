@@ -7,8 +7,8 @@
 #include "io.h"
 #include "lib.h"
 #include "atari.h"
-#include "display.h"
 #include "editor.h"
+#include "machine.h"
 
 struct idt_entry {
     uint16_t offset_low;
@@ -94,7 +94,6 @@ static void __attribute__((noreturn)) panic(struct regs *r)
     vmem[COLOR2] = 0x34;
     vmem[COLOR4] = 0x34;
     vmem[CRSINH] = 1;
-    display_colors();
     say("\n\nSYSTEM ERROR ");
     say(fmt_int(buf, (int32_t)r->int_no));
     say(": ");
@@ -104,8 +103,8 @@ static void __attribute__((noreturn)) panic(struct regs *r)
     say(" ERR=$");
     say(fmt_hex(buf, r->err_code, 4));
     say("\n\nSYSTEM HALTED - PRESS RESET\n");
-    for (;;)
-        __asm__ volatile ("cli; hlt");
+    for (;;)                                /* the machine goes on drawing, and RESET works */
+        machine_idle();
 }
 
 /* Called from isr.S for every interrupt. */

@@ -8,6 +8,8 @@
 #include "basic.h"
 #include "atari.h"
 #include "arch.h"
+#include "cpu6502.h"
+#include "machine.h"
 #include "memmap.h"
 #include "lib.h"
 
@@ -16,6 +18,7 @@ int deg_mode;
 
 /* STR$ and CHR$ results live in BASIC's scratch area at $0480. */
 #define TEMP_BASE 0x0480
+#define MAX_USR_ARGS 32
 static unsigned temp_next;
 
 void expr_reset_temps(void)
@@ -213,17 +216,28 @@ static fp_t function(int f)
         return r;
     }
     if (f == F_USR) {
-        unsigned addr = eval_int();
+        unsigned addr = eval_int(), v[MAX_USR_ARGS];
+        int k = 0;
         while (vmem[tp] == T_COMMA) {
             tp++;
-            eval_num();
+            unsigned x = eval_int();
+            if (k == MAX_USR_ARGS)
+                basic_throw(E_STACK);
+            v[k++] = x;
         }
         expect(T_RPAR);
-        if (addr == COLDSV)                 /* X=USR(58487): cold start */
-            os_reset(2);
-        if (addr == WARMSV)                 /* X=USR(58484): warm start */
-            os_reset(1);
-        fp_zero(&r);                        /* no 6502 here to run machine code */
+        /* the routine pulls the count, then each argument's high and low
+         * byte, first to last, and RTS */
+        uint8_t stack[2 * MAX_USR_ARGS + 1];
+        int n = 0;
+        for (int i = k - 1; i >= 0; i--) {
+            stack[n++] = (uint8_t)v[i];
+            stack[n++] = (uint8_t)(v[i] >> 8);
+        }
+        stack[n++] = (uint8_t)k;
+        cpu.p &= (uint8_t)~FLAG_D;
+        machine_call_with((uint16_t)addr, stack, n);
+        fp_from_uint(&r, peekw(FR0));
         return r;
     }
 
@@ -246,7 +260,7 @@ static fp_t function(int f)
     case F_PEEK:
         if (fp_fpi(&a, &n))
             basic_throw(E_VALUE);
-        fp_from_uint(&r, peek((uint16_t)n));
+        fp_from_uint(&r, bus_read((uint16_t)n));
         break;
     default: {                              /* PADDLE, STICK, PTRIG, STRIG */
         static const uint16_t base[] = { PADDL0, STICK0, PTRIG0, STRIG0 };

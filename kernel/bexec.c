@@ -9,8 +9,10 @@
 #include "atari.h"
 #include "arch.h"
 #include "cio.h"
+#include "cpu6502.h"
 #include "editor.h"
 #include "kjmp.h"
+#include "machine.h"
 #include "memmap.h"
 #include "selftest.h"
 #include "diskmenu.h"
@@ -691,6 +693,8 @@ static void st_run(void)
  * the Self Test, like a 65XE without a disk drive. */
 static void st_dos(void)
 {
+    if (vmem[BOOTQ] & 1)                    /* a DOS was booted: it takes over; */
+        machine_rerun(peekw(DOSVEC));       /* its B command comes back to $A000 */
     if (!pack_count())
         selftest_run();
     char name[20];
@@ -817,7 +821,7 @@ static void statement(uint8_t s)
         b = eval_int();
         if (b > 255)
             basic_throw(E_VALUE);
-        poke((uint16_t)a, (uint8_t)b);
+        bus_write((uint16_t)a, (uint8_t)b);
         break;
     case S_COLOR:
         a = eval_int();
@@ -855,7 +859,7 @@ static void statement(uint8_t s)
         c = eval_int();
         if (a > 4 || b > 15 || c > 15)
             basic_throw(E_VALUE);
-        poke((uint16_t)(COLOR0 + a), (uint8_t)(b * 16 + c));
+        vmem[COLOR0 + a] = (uint8_t)(b * 16 + c);   /* a shadow register */
         break;
     case S_SOUND:
         a = eval_int(); comma();
@@ -864,9 +868,9 @@ static void statement(uint8_t s)
         d = eval_int();
         if (a > 3 || b > 255 || c > 15 || d > 15)
             basic_throw(E_VALUE);
-        poke((uint16_t)(AUDCTL), 0);
-        poke((uint16_t)(AUDF1 + 2 * a), (uint8_t)b);
-        poke((uint16_t)(AUDF1 + 2 * a + 1), (uint8_t)(c * 16 + d));
+        bus_write(AUDCTL, 0);
+        bus_write((uint16_t)(AUDF1 + 2 * a), (uint8_t)b);
+        bus_write((uint16_t)(AUDF1 + 2 * a + 1), (uint8_t)(c * 16 + d));
         break;
     case S_OPEN:
         expect(T_HASH);
@@ -943,6 +947,14 @@ static void statement(uint8_t s)
 
 /* ---- the run loop ------------------------------------------------------------ */
 
+/* How long a statement takes on a real 65XE, in machine cycles. For now
+ * the same for all of them; this one function is where to calibrate. */
+static uint32_t statement_cycles(uint8_t token)
+{
+    (void)token;
+    return 1600;
+}
+
 static void execute(void)
 {
     for (;;) {
@@ -950,8 +962,6 @@ static void execute(void)
             vmem[BRKKEY] = 0x80;
             basic_throw(E_BREAK);
         }
-        os_check_reset();
-        memmap_service();
         unsigned len = vmem[line_addr + 2];
         if (stmt_off >= len) {
             if (peekw(line_addr) >= DIRECT_LINE)
@@ -971,6 +981,7 @@ static void execute(void)
         statement(vmem[s + 1]);
         if (!jumped)
             stmt_off = next_off;
+        machine_spend(statement_cycles(vmem[s + 1]));
     }
 }
 
@@ -1083,6 +1094,19 @@ static void __attribute__((noreturn)) main_loop(int print_ready_first)
         stmt_off = 3;
         ready = run();
     }
+}
+
+void basic_trap(uint8_t n)
+{
+    (void)n;
+    if (machine_nested())                   /* JMP $A000 from inside other code: */
+        machine_rerun((uint16_t)(cpu.pc - 2));  /* the C stack does not grow */
+    cpu.s = 0xFF;
+    int cold = !vmem[WARMST];               /* the OS says: first start */
+    vmem[WARMST] = 0xFF;
+    if (cold)
+        basic_cold();
+    basic_warm();
 }
 
 void basic_cold(void)

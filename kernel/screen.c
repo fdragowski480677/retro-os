@@ -61,7 +61,6 @@ static void plot(int x, int y, uint8_t value)
         vmem[a] = to_internal(value);
     else
         vmem[a] = (uint8_t)((vmem[a] & ~mask) | ((value << shift) & mask));
-    display_write(a);
 }
 
 static uint8_t read_point(int x, int y)

@@ -1,8 +1,6 @@
-/* display.h - ANTIC + GTIA: turn screen memory into a picture.
- *
- * Screen memory lives in the Atari memory (vmem) exactly where the Atari
- * OS puts it, so POKEing into it changes the picture and PEEK reads it.
- */
+/* display.h - the GRAPHICS modes: display list and screen memory, set up
+ * the way the Atari OS does it. ANTIC and GTIA draw them (see the machine);
+ * screen memory is in the Atari RAM where the OS puts it. */
 #ifndef DISPLAY_H
 #define DISPLAY_H
 #include <stdint.h>
@@ -12,12 +10,6 @@
  * and sets SAVMSC, TXTMSC, MEMTOP, SDLSTL, DINDEX, BOTSCR. Returns 0 or
  * Atari error 147 (not enough memory - GRAPHICS 0 is reopened). */
 int  display_open(int mode, int split, int clear);
-
-void display_redraw(void);
-void display_write(uint16_t addr);    /* a byte of Atari memory changed */
-void display_colors(void);            /* colour shadow registers changed */
-void display_config(void);            /* CHBAS / CHACT / SDMCTL changed */
-void display_service(void);           /* do deferred redraws */
 
 int  display_mode(void);
 int  display_split(void);

@@ -15,10 +15,10 @@ enum { MEDIA_XEX, MEDIA_ATR, MEDIA_CAR };
 extern uint8_t xos_rom[0x4000];
 
 int  xos_media_kind(const char *name, const uint8_t *data, uint32_t len);
-void xos_power_on(int kind, const uint8_t *data, uint32_t len);
-void xos_warm(void);                  /* RESET key */
+void xos_medium(int kind, const uint8_t *data, uint32_t len, int with_basic);
+                                      /* what is in the slot/drive; kind -1: nothing */
+void xos_power_on(void);              /* ROM images, RAM cleared, medium inserted */
 void xos_trap(uint8_t n);
-void xos_idle_vbi(void);              /* clock and shadows while C code waits */
 void xos_key_event(int code);         /* what the keyboard handler does with a key */
 void xos_break_event(void);           /* ... and with the BREAK key */
 
