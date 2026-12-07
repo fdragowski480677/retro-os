@@ -186,11 +186,17 @@ $(BUILD)/packtest: host/packtest.c kernel/pack.c $(wildcard kernel/*.h)
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -DHOST_SIM -Ikernel -Iboot -o $@ host/packtest.c kernel/lib.c
 
-test: $(BUILD)/packtest $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/siotest $(BUILD)/cyctest $(BUILD)/coretest
+$(BUILD)/carttest: host/carttest.c kernel/cart.c kernel/cart.h
+	@mkdir -p $(@D)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -DHOST_SIM -Ikernel -o $@ host/carttest.c kernel/cart.c kernel/lib.c
+
+test: $(BUILD)/carttest $(BUILD)/packtest $(BUILD)/sim $(BUILD)/fptest $(BUILD)/sndtest $(BUILD)/pokeytest $(BUILD)/siotest $(BUILD)/cyctest $(BUILD)/coretest
 	$(BUILD)/cyctest
 	$(BUILD)/coretest
 	$(BUILD)/pokeytest
 	$(BUILD)/siotest
+	$(BUILD)/carttest
 	sh host/ptest.sh $(BUILD)
 	$(BUILD)/sndtest
 	$(BUILD)/fptest

@@ -18,6 +18,7 @@ asm pixels.asm  PIXELS.XEX
 asm pause.asm   PAUSE.XEX
 asm boot.asm    BOOT.ATR atr
 asm cart.asm    CART.CAR car
+asm cart4k.asm  ZROM4K.ROM raw
 asm xegs.asm    xegs.rom raw
 python3 - <<'EOF' || exit 1
 # a 32K XEGS cartridge: banks 0-2 hold their own number, bank 3 the program
@@ -29,11 +30,11 @@ open('build/mt/XEGS.CAR', 'wb').write(b'CART' + (12).to_bytes(4, 'big') +
 open('build/mt/LISTING.LST', 'wb').write(b'10 PRINT "LISTING RAN"\x9b20 END\x9b')
 EOF
 python3 tools/mkpack.py -o $D/test.pak $D/SYSTEST.XEX $D/HELLO.XEX $D/INPUT.XEX $D/GFX.XEX \
-    $D/BOOT.ATR $D/CART.CAR $D/XEGS.CAR $D/LISTING.LST >/dev/null || exit 1
+    $D/BOOT.ATR $D/CART.CAR $D/XEGS.CAR $D/LISTING.LST $D/ZROM4K.ROM >/dev/null || exit 1
 python3 tools/mkpack.py -o $D/cycles.pak $D/CYCLES.XEX $D/PAUSE.XEX $D/PIXELS.XEX >/dev/null || exit 1
 export RETRO_PACK=$D/test.pak
 # the menu: A BOOT.ATR  B CART.CAR  C GFX.XEX  D HELLO.XEX  E INPUT.XEX
-#           F LISTING.LST  G SYSTEST.XEX  H XEGS.CAR
+#           F LISTING.LST  G SYSTEST.XEX  H XEGS.CAR  I ZROM4K.ROM (a 4K cartridge)
 
 run() {
     timeout 60 "$SIM" "$1" "$OUT.png" >/dev/null 2>"$OUT.err" || { echo "FAIL (sim crashed or hung): $1"; cat "$OUT.err"; return 1; }
@@ -64,6 +65,7 @@ check 'DOS{RET}A{WAIT 60}{RESET}{WAIT 30}'         'DOSINI CALLS: 02'
 check 'DOS{RET}B{WAIT 30}'                         'RAMTOP A0'
 check 'DOS{RET}B{WAIT 30}{RESET}{WAIT 30}'         'INIT CALLED 02'
 check 'DOS{RET}H{WAIT 30}'                         'XEGS BANKS:00 01 02'
+check 'DOS{RET}I{WAIT 30}'                         'CARTRIDGE STARTED'     # a raw 4K ROM at $B000
 check 'DOS{RET}F{WAIT 30}'                         'LISTING RAN'
 check 'DOS{RET}G{WAIT 50}{COLD}{WAIT 20}'          'READY'
 check '10 ? "KEPT"{RET}DOS{RET}G{WAIT 50}{RESET}{WAIT 10}{RET}LIST{RET}' '10 ? "KEPT"'

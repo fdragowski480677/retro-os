@@ -1277,7 +1277,7 @@ int xos_media_kind(const char *name, const uint8_t *data, uint32_t len)
         return cart_type_supported(data[7], len - 16) ? MEDIA_CAR : -1;
     if (len >= 6 && data[0] == 0xFF && data[1] == 0xFF)
         return MEDIA_XEX;
-    if (!strcmp(ext, "ROM") && (len == 8192 || len == 16384))
+    if (!strcmp(ext, "ROM") && cart_raw_type(len))
         return MEDIA_CAR;
     return -1;
 }
@@ -1302,7 +1302,7 @@ void xos_power_on(void)
         if (!memcmp(media_data, "CART", 4))
             cart_insert(media_data + 16, media_len - 16, media_data[7]);
         else
-            cart_insert(media_data, media_len, media_len == 8192 ? 1 : 2);
+            cart_insert(media_data, media_len, cart_raw_type(media_len));
     }
     if (media == MEDIA_CAS)
         tape_insert(media_data, media_len);

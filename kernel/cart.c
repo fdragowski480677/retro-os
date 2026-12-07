@@ -1,43 +1,98 @@
 /* cart.c - cartridges (see cart.h).
  *
- * CAR header types: 1/2 standard 8K/16K; 12-14, 23-25 XEGS; 33-38 XEGS
- * with a switch-off bit; 26-32 MegaCart; 8/22 Williams; 41 Atarimax 128K */
+ * Every cartridge the machine knows is one line of the table below: its
+ * CAR header type, size and how it is banked. The window of the cartridge
+ * is $A000-$BFFF (8K), or $8000-$BFFF for the 16K ones; banked cartridges
+ * are switched by what the program reads or writes in $D500-$D5FF.
+ *
+ *   plain    fixed, at the top of the window
+ *   xegs     8K bank at $8000 chosen by a write to any $D5xx address, the last
+ *            bank fixed at $A000; "switchable": bit 7 of the value switches the
+ *            cartridge off
+ *   mega     16K bank at $8000-$BFFF chosen by a write (low 7 bits); bit 7 off
+ *   banked   8K banks at $A000: an access to the register addresses (a window
+ *            at $D500+first, `span` long) picks bank = address & bank_mask,
+ *            and switches the cartridge off if the address has the bit off_bit
+ *   oneshot  fixed, and switched off for good by any access to $D5xx
+ */
 #include "cart.h"
 #include "lib.h"
 
-enum { CK_NONE, CK_STD, CK_XEGS, CK_MEGA, CK_WILLIAMS, CK_MAX128 };
+enum { PLAIN, XEGS, MEGA, BANKED, ONESHOT };
+
+struct cart_def {
+    uint16_t type;
+    const char *name;
+    uint32_t size;
+    uint8_t kind, switchable;
+    uint8_t first, span, bank_mask, off_bit;    /* banked: see above */
+};
+
+#define X(id, nm, kb, sw)  { id, nm, (kb) * 1024u, XEGS, sw, 0, 0, 0, 0 }
+#define M(id, nm, kb)      { id, nm, (kb) * 1024u, MEGA, 0, 0, 0, 0, 0 }
+#define B(id, nm, kb, first, span, mask, off) { id, nm, (kb) * 1024u, BANKED, 0, first, span, mask, off }
+
+static const struct cart_def defs[] = {
+    { 1,    "Standard 8K",       8192,  PLAIN,   0, 0, 0, 0, 0 },
+    { 2,    "Standard 16K",      16384, PLAIN,   0, 0, 0, 0, 0 },
+    /* raw ROM files of 2K and 4K have no CAR type: these numbers are ours */
+    { CART_RAW_2K, "Raw ROM 2K", 2048,  PLAIN,   0, 0, 0, 0, 0 },
+    { CART_RAW_4K, "Raw ROM 4K", 4096,  PLAIN,   0, 0, 0, 0, 0 },
+    B(8,  "Williams 64K",        64,  0x00, 0x10, 0x07, 0x08),
+    B(22, "Williams 32K",        32,  0x00, 0x10, 0x07, 0x08),
+    B(9,  "Express 64K",         64,  0x70, 0x10, 0x07, 0x08),
+    B(10, "Diamond GOS 64K",     64,  0xD0, 0x10, 0x07, 0x08),
+    B(11, "SpartaDOS X 64K",     64,  0xE0, 0x10, 0x07, 0x08),
+    B(41, "Atarimax 128K",       128, 0x00, 0x20, 0x0F, 0x10),
+    B(42, "Atarimax 1M",         1024, 0x00, 0x00, 0x7F, 0x80),     /* span 0 = 256 */
+    X(12, "XEGS 32K", 32, 0),   X(13, "XEGS 64K", 64, 0),   X(14, "XEGS 128K", 128, 0),
+    X(23, "XEGS 256K", 256, 0), X(24, "XEGS 512K", 512, 0), X(25, "XEGS 1M", 1024, 0),
+    X(33, "Switchable XEGS 32K", 32, 1),   X(34, "Switchable XEGS 64K", 64, 1),
+    X(35, "Switchable XEGS 128K", 128, 1), X(36, "Switchable XEGS 256K", 256, 1),
+    X(37, "Switchable XEGS 512K", 512, 1), X(38, "Switchable XEGS 1M", 1024, 1),
+    M(26, "MegaCart 16K", 16),   M(27, "MegaCart 32K", 32),   M(28, "MegaCart 64K", 64),
+    M(29, "MegaCart 128K", 128), M(30, "MegaCart 256K", 256), M(31, "MegaCart 512K", 512),
+    M(32, "MegaCart 1M", 1024),
+    { 39,   "Phoenix 8K",        8192,  ONESHOT, 0, 0, 0, 0, 0 },
+    { 40,   "Blizzard 16K",      16384, ONESHOT, 0, 0, 0, 0, 0 },
+};
+
+static const struct cart_def *find(int type)
+{
+    for (unsigned i = 0; i < sizeof defs / sizeof defs[0]; i++)
+        if (defs[i].type == type)
+            return &defs[i];
+    return 0;
+}
+
 static struct {
-    int kind, banks, bank, off, switchable;
+    const struct cart_def *def;
+    int banks, bank, off;
     const uint8_t *data;
-    uint32_t len;
     uint16_t start;
 } cart;
 
-static int car_kind(int type, uint32_t len, int *banksize)
-{
-    *banksize = 8192;
-    switch (type) {
-    case 1:  return len == 8192 ? CK_STD : CK_NONE;
-    case 2:  return len == 16384 ? CK_STD : CK_NONE;
-    case 12: case 13: case 14: case 23: case 24: case 25:
-    case 33: case 34: case 35: case 36: case 37: case 38:
-        return CK_XEGS;
-    case 26: case 27: case 28: case 29: case 30: case 31: case 32:
-        *banksize = 16384;
-        return CK_MEGA;
-    case 8: case 22:
-        return CK_WILLIAMS;
-    case 41:
-        return CK_MAX128;
-    default:
-        return CK_NONE;
-    }
-}
-
 int cart_type_supported(int type, uint32_t len)
 {
-    int bs, k = car_kind(type, len, &bs);
-    return k != CK_NONE && len >= (uint32_t)bs && len % (uint32_t)bs == 0;
+    const struct cart_def *d = find(type);
+    return d && d->size == len;
+}
+
+const char *cart_type_name(int type)
+{
+    const struct cart_def *d = find(type);
+    return d ? d->name : "";
+}
+
+int cart_raw_type(uint32_t len)
+{
+    switch (len) {
+    case 2048:  return CART_RAW_2K;
+    case 4096:  return CART_RAW_4K;
+    case 8192:  return 1;
+    case 16384: return 2;
+    default:    return 0;
+    }
 }
 
 void cart_remove(void)
@@ -47,51 +102,55 @@ void cart_remove(void)
 
 void cart_insert(const uint8_t *data, uint32_t len, int type)
 {
-    int bs;
+    const struct cart_def *d = find(type);
     cart_remove();
-    cart.kind = car_kind(type, len, &bs);
-    if (cart.kind == CK_NONE)
+    if (!d || !cart_type_supported(type, len))
         return;
+    cart.def = d;
     cart.data = data;
-    cart.len = len;
-    cart.banks = (int)(len / (uint32_t)bs);
-    cart.switchable = type >= 33 && type <= 38;
-    switch (cart.kind) {
-    case CK_STD:  cart.start = (uint16_t)(0xC000 - len); break;
-    case CK_XEGS:
-    case CK_MEGA: cart.start = 0x8000; break;
+    switch (d->kind) {
+    case XEGS:
+    case BANKED: cart.banks = (int)(len / 8192); break;
+    case MEGA:   cart.banks = (int)(len / 16384); break;
+    default:     cart.banks = 1; break;
+    }
+    switch (d->kind) {
+    case PLAIN:
+    case ONESHOT: cart.start = (uint16_t)(0xC000 - len); break;
+    case XEGS:
+    case MEGA:    cart.start = 0x8000; break;
     default:      cart.start = 0xA000; break;
     }
 }
 
 int cart_present(void)
 {
-    return cart.kind && !cart.off;
+    return cart.def && !cart.off;
 }
 
 uint16_t cart_start(void)
 {
-    return cart.kind ? cart.start : 0xC000;
+    return cart.def ? cart.start : 0xC000;
 }
 
 int cart_read(uint16_t a, uint8_t *v)
 {
-    if (!cart.kind || cart.off || a < cart.start || a >= 0xC000)
+    if (!cart.def || cart.off || a < cart.start || a >= 0xC000)
         return 0;
     uint32_t off;
-    switch (cart.kind) {
-    case CK_STD:
-        off = (uint32_t)(a - cart.start);
-        break;
-    case CK_XEGS:                           /* $8000 switchable, $A000 last bank */
+    switch (cart.def->kind) {
+    case XEGS:                              /* $8000 switchable, $A000 last bank */
         off = a >= 0xA000 ? (uint32_t)(cart.banks - 1) * 8192 + (a & 0x1FFF)
                           : (uint32_t)(cart.bank % cart.banks) * 8192 + (a & 0x1FFF);
         break;
-    case CK_MEGA:
+    case MEGA:
         off = (uint32_t)(cart.bank % cart.banks) * 16384 + (uint32_t)(a - 0x8000);
         break;
-    default:
+    case BANKED:
         off = (uint32_t)(cart.bank % cart.banks) * 8192 + (a & 0x1FFF);
+        break;
+    default:
+        off = (uint32_t)(a - cart.start);
         break;
     }
     *v = cart.data[off];
@@ -107,33 +166,33 @@ int cart_write(uint16_t a, uint8_t v)
 
 uint8_t cart_control(uint16_t a, uint8_t v, int write)
 {
-    switch (cart.kind) {
-    case CK_XEGS:
+    const struct cart_def *d = cart.def;
+    if (!d)
+        return 0xFF;
+    unsigned lo = a & 0xFF;
+    switch (d->kind) {
+    case XEGS:
         if (write) {
             cart.bank = v & 0x7F;
-            if (cart.switchable)
+            if (d->switchable)
                 cart.off = (v & 0x80) != 0;
         }
         break;
-    case CK_MEGA:
+    case MEGA:
         if (write) {
             cart.bank = v & 0x7F;
             cart.off = (v & 0x80) != 0;
         }
         break;
-    case CK_WILLIAMS:                       /* any access to $D500-$D50F */
-        if ((a & 0xF0) == 0) {
-            cart.off = (a & 8) != 0;
+    case BANKED:                            /* a read does it too */
+        if (lo >= d->first && lo < d->first + (d->span ? d->span : 256u)) {
+            cart.off = (lo & d->off_bit) != 0;
             if (!cart.off)
-                cart.bank = a & 7;
+                cart.bank = (int)(lo & d->bank_mask);
         }
         break;
-    case CK_MAX128:
-        if ((a & 0xE0) == 0) {
-            cart.off = (a & 0x10) != 0;
-            if (!cart.off)
-                cart.bank = a & 15;
-        }
+    case ONESHOT:
+        cart.off = 1;
         break;
     }
     return 0xFF;
