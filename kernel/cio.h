@@ -8,7 +8,7 @@
  *   E:  screen editor (IOCB #0 is always open to it)
  *   S:  screen / graphics          K:  keyboard
  *   P:  printer - none connected, so ERROR 138 (timeout) like a real 65XE
- *   C:  cassette - a "tape" in RAM: CSAVE then CLOAD works until power-off
+ *   C:  cassette recorder: a .CAS tape (tape.c); CSAVE makes one in the pack
  *   D:  the program files on the boot disk (in xos.c)
  *
  * are handlers behind the tables in HATABS; the ones in C are the dev_*

@@ -29,6 +29,7 @@
 #include "pokey.h"
 #include "dos.h"
 #include "sio.h"
+#include "tape.h"
 
 uint8_t xos_rom[0x4000];
 extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
@@ -36,6 +37,7 @@ extern const uint8_t font8x8[128 * 8];      /* generated: build/gen/font.c */
 /* ---- OS variables not already in atari.h --------------------------------- */
 #define CASINI  0x02
 #define DOSINI  0x0C
+#define CASBUF  0x03FD
 #define POKMSK  0x10
 #define RTCLOK  0x12
 #define ICHIDZ  0x20
@@ -513,6 +515,22 @@ static int d_open(int n)
 
 /* ---- SIO ------------------------------------------------------------------- */
 
+/* DDEVIC $60 is the cassette recorder, which the OS handles itself: R reads
+ * the next record's 128 bytes, W writes one, with DAUX1 the control byte. */
+static uint8_t tape_sio(struct sio_req *r)
+{
+    uint8_t ctrl;
+    if (r->cmd == 0x52 && r->len == 128) {
+        int err = tape_read_record(&ctrl, r->data);
+        r->got = 128;
+        vmem[CASBUF + 2] = ctrl;
+        return err ? (uint8_t)err : 1;
+    }
+    if (r->cmd == 0x57 && r->len == 128)
+        return tape_write_record(r->aux1 ? r->aux1 : 0xFC, r->data, 250) ? 144 : 1;
+    return 139;
+}
+
 static uint8_t sio(void)
 {
     static uint8_t buf[65536];
@@ -528,7 +546,7 @@ static uint8_t sio(void)
     int out = r.cmd == 0x50 || r.cmd == 0x57;
     for (int i = 0; i < r.len; i++)
         buf[i] = out ? bus_read((uint16_t)(at_ + i)) : 0;
-    uint8_t st = sio_command_frame(&r);
+    uint8_t st = r.dev == 0x60 ? tape_sio(&r) : sio_command_frame(&r);
     if (st == 1 && !out)
         for (int i = 0; i < r.len && i < r.got; i++)
             bus_write((uint16_t)(at_ + i), buf[i]);
@@ -1141,6 +1159,32 @@ static void start_atr(void)
     call6502((uint16_t)(load + 6), a_bootret);
 }
 
+/* Boot from cassette, as the OS does with START held down: the first record
+ * is a boot record (flags, number of records, load address, CASINI) and the
+ * records are loaded one after the other. The tape is "already playing". */
+static int start_tape(void)
+{
+    uint8_t ctrl, rec[128];
+    tape_rewind();
+    if (tape_read_record(&ctrl, rec))
+        return 0;
+    int n = rec[1] ? rec[1] : 256;
+    uint16_t load = (uint16_t)(rec[2] | rec[3] << 8);
+    pokew_raw(CASINI, (uint16_t)(rec[4] | rec[5] << 8));
+    pokew_raw(BOOTAD, load);
+    vmem[DFLAGS] = rec[0];
+    vmem[DBSECT] = rec[1];
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < 128; j++)
+            bus_write((uint16_t)(load + 128 * i + j), rec[j]);
+        if (i + 1 < n && tape_read_record(&ctrl, rec))
+            return 0;
+    }
+    boot_phase = 30;
+    call6502((uint16_t)(load + 6), a_bootret);
+    return 1;
+}
+
 /* Nothing more to start: a medium is finished, with none in the machine
  * waits for RESET (BASIC switched off with OPTION). */
 static void nothing_to_run(void)
@@ -1174,6 +1218,15 @@ static void boot_continue(void)
         boot_phase = 2;
         call6502(peekw(DOSINI), a_bootret);
         return;
+    case 30:                                /* the tape's boot code returned */
+        if (cpu.p & FLAG_C) {
+            nothing_to_run();
+            return;
+        }
+        vmem[BOOTQ] |= 2;
+        boot_phase = 2;
+        call6502(peekw(CASINI), a_bootret);
+        return;
     case 2:
     case 22:
         vmem[COLDST] = 0;
@@ -1203,7 +1256,7 @@ static void boot_continue(void)
             cpu.pc = bus_w(0xBFFA);
             return;
         }
-        if (vmem[BOOTQ] & 1) {
+        if (vmem[BOOTQ] & 3) {
             cpu.pc = peekw(DOSVEC);
             return;
         }
@@ -1218,6 +1271,8 @@ int xos_media_kind(const char *name, const uint8_t *data, uint32_t len)
     const char *ext = dot ? dot + 1 : "";
     if (len >= 16 && data[0] == 0x96 && data[1] == 0x02)
         return MEDIA_ATR;
+    if (len >= 8 && !memcmp(data, "FUJI", 4))
+        return MEDIA_CAS;
     if (len >= 16 && !memcmp(data, "CART", 4))
         return cart_type_supported(data[7], len - 16) ? MEDIA_CAR : -1;
     if (len >= 6 && data[0] == 0xFF && data[1] == 0xFF)
@@ -1249,6 +1304,8 @@ void xos_power_on(void)
         else
             cart_insert(media_data, media_len, media_len == 8192 ? 1 : 2);
     }
+    if (media == MEDIA_CAS)
+        tape_insert(media_data, media_len);
     disk_eject_boot();
     if (media == MEDIA_ATR)
         disk_mount_boot((uint8_t *)media_data, media_len);
@@ -1268,10 +1325,16 @@ static void reset_trap(void)
         boot_phase = 20;
         if (vmem[BOOTQ] & 1)
             call6502(peekw(DOSINI), a_bootret);
+        else if (vmem[BOOTQ] & 2)
+            call6502(peekw(CASINI), a_bootret);
         else
             boot_continue();
         return;
     }
+    /* START held down at power on: a boot from the tape, if one is in */
+    int start = !(bus_read(0xD01F) & 1);
+    if (((media == -1 && start) || (media == MEDIA_CAS && tape_is_boot())) && tape_present() && start_tape())
+        return;
     switch (media) {
     case MEDIA_XEX: start_xex(); break;
     case MEDIA_ATR: start_atr(); break;

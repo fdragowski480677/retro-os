@@ -31,6 +31,7 @@ void mach_schedule(int ev, uint32_t when, void (*fn)(void))
 
 void mach_cancel(int ev) { event[ev].fn = 0; }
 
+void tape_motor(int on) { (void)on; }
 void pack_touch(const void *p, uint32_t len) { (void)p; (void)len; }
 int pack_present(void) { return 1; }    /* there is a pack: D1: always answers */
 

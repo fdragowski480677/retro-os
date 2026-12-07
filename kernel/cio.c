@@ -14,6 +14,7 @@
 #include "machine.h"
 #include "screen.h"
 #include "sound.h"
+#include "tape.h"
 
 #define ERR_BADIOCB    134
 #define ERR_RDONLY     135     /* read-only: can't write */
@@ -145,10 +146,6 @@ int cio_point(int n, unsigned sector, unsigned byte)
 
 /* ---- the handlers ----------------------------------------------------------- */
 
-/* The cassette: 64 KiB of "tape" that survives RESET (but not power-off). */
-static uint8_t tape[65536];
-static unsigned tape_len, tape_pos;
-
 /* "Press PLAY (and RECORD), then any key": one or two beeps, then
  * K_WOULD_BLOCK until the key comes (the OS asks again). */
 static int tape_prompt(int beeps)
@@ -176,17 +173,11 @@ int dev_open(char dev, uint8_t aux1, uint8_t aux2)
         return 0;
     case 'S':
         return s_open(aux1, aux2);
-    case 'C':
-        if (aux1 & 8) {
-            int err = tape_prompt(2);
-            if (!err)
-                tape_len = 0;
-            return err;
-        }
-        int err = tape_prompt(1);
-        if (!err)
-            tape_pos = 0;
-        return err;
+    case 'C': {
+        int write = (aux1 & 8) != 0;
+        int err = tape_prompt(write ? 2 : 1);
+        return err ? err : tape_open(write, aux2);
+    }
     default:                            /* K: and P: */
         return 0;
     }
@@ -194,8 +185,7 @@ int dev_open(char dev, uint8_t aux1, uint8_t aux2)
 
 int dev_close(char dev)
 {
-    (void)dev;
-    return 0;
+    return dev == 'C' ? tape_close() : 0;
 }
 
 int dev_put(char dev, uint8_t c)
@@ -206,11 +196,7 @@ int dev_put(char dev, uint8_t c)
     case 'P':
         delay_ms(1500);                     /* nobody answers... */
         return ERR_TIMEOUT;
-    case 'C':
-        if (tape_len >= sizeof tape)
-            return 163;
-        tape[tape_len++] = c;
-        return 0;
+    case 'C': return tape_put(c);
     default:
         return ERR_RDONLY;
     }
@@ -222,11 +208,7 @@ int dev_get(char dev, uint8_t *c)
     case 'E': return e_get_byte(c);
     case 'S': return s_get(c);
     case 'K': return k_get(c);
-    case 'C':
-        if (tape_pos >= tape_len)
-            return ERR_EOF;
-        *c = tape[tape_pos++];
-        return 0;
+    case 'C': return tape_get(c);
     default:
         return ERR_NOTIMPL;
     }

@@ -13,6 +13,7 @@
 #include "machine.h"
 #include "pack.h"
 #include "pokey.h"
+#include "tape.h"
 
 #define UNITS 4
 
@@ -465,6 +466,7 @@ void sio_reset(void)
 {
     mach_cancel(EV_SIO);
     mach_cancel(EV_SIO2);
+    tape_motor(0);
     bus.cmdline = bus.nframe = bus.waiting = 0;
     bus.n = bus.pos = 0;
 }
@@ -483,7 +485,7 @@ void sio_line_command(int asserted)
     command_frame_done();
 }
 
-void sio_line_motor(int on) { (void)on; }
+void sio_line_motor(int on) { tape_motor(on); }
 
 void sio_byte_out(uint8_t byte, unsigned cycles_per_bit)
 {

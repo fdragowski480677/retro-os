@@ -15,6 +15,8 @@
  *   {INSLINE} {TAB} {ESC} {INV} {CAPS} {CTRL-x}       keys
  *   {BREAK} {RESET} {COLD} {START} {SELECT} {OPTION} {HELP}
  *   {COLD OPTION}  switch off and on with OPTION held (BASIC stays off)
+ *   {COLD START}   ... with START held (boots the tape in the recorder; with BASIC
+ *                  in, BASIC starts after it, so a boot tape wants {COLD START+OPTION})
  *   {SHIFT-x}      the letter x typed with SHIFT held (SHIFT+letter in the disk menu)
  *   {WAIT n}   let n frames (1/50 s) pass, e.g. while a program runs
  *   {SNAP}     extra screenshot: shot-1.png, shot-2.png, ...
@@ -25,6 +27,7 @@
  * $RETRO_WAV names a .wav file to record the sound to.
  * $RETRO_PACK_SAVE=1 lets files saved on D1: (the pack) be written back into
  * the $RETRO_PACK file, as the kernel writes them to the boot disk.
+ * $RETRO_CAS=file puts a .CAS tape in the cassette recorder; {COLD START} boots it.
  * $RETRO_D1 ... $RETRO_D4 put a disk image (ATR or XFD file) in a drive, or
  * "blank", "blank:ed", "blank:dd", "blank:512" an empty one; the image is
  * kept in memory, and $RETRO_Dn_SAVE=file writes it (as an ATR or XFD) when
@@ -50,6 +53,7 @@
 #include "blk.h"
 #include "pack.h"
 #include "sio.h"
+#include "tape.h"
 #include "pokeysnd.h"
 #include "sound.h"
 #include "antic.h"
@@ -388,6 +392,12 @@ static void next_event(int may_type)
         sim_request_reset(tok[0] == 'R' ? 1 : 2);
         return;
     }
+    if (!strcmp(tok, "COLD START") || !strcmp(tok, "COLD START+OPTION")) {   /* START held down: boot from tape */
+        sim_set_consol(tok[10] ? 5 : 1);
+        consol_frames = 3;
+        sim_request_reset(2);
+        return;
+    }
     if (!strcmp(tok, "COLD OPTION")) {      /* switched on with OPTION held down */
         sim_set_consol(4);
         consol_frames = 3;
@@ -557,6 +567,23 @@ static void disks_init(void)
         }
     }
     atexit(save_disks);
+    const char *cas = getenv("RETRO_CAS");
+    if (cas && *cas) {
+        FILE *f = fopen(cas, "rb");
+        if (!f) {
+            perror(cas);
+            exit(1);
+        }
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        uint8_t *buf = malloc((size_t)n + 1);
+        if (fread(buf, 1, (size_t)n, f) != (size_t)n || !tape_insert(buf, (uint32_t)n)) {
+            fprintf(stderr, "%s: not a .CAS file\n", cas);
+            exit(1);
+        }
+        fclose(f);
+    }
 }
 
 int main(int argc, char **argv)

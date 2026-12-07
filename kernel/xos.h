@@ -10,7 +10,7 @@
 #define XOS_H
 #include <stdint.h>
 
-enum { MEDIA_XEX, MEDIA_ATR, MEDIA_CAR };
+enum { MEDIA_XEX, MEDIA_ATR, MEDIA_CAR, MEDIA_CAS };
 
 extern uint8_t xos_rom[0x4000];
 
