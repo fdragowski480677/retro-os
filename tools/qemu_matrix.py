@@ -17,8 +17,8 @@ BUILD = os.path.join(ROOT, 'build')
 OUT = os.path.join(BUILD, 'qm')
 
 
-def symbol(name):
-    out = subprocess.run(['nm', os.path.join(BUILD, 'kernel.elf')], capture_output=True,
+def symbol(name, elf='kernel.elf'):
+    out = subprocess.run(['nm', os.path.join(BUILD, elf)], capture_output=True,
                          text=True, check=True).stdout
     return int(re.search(r'^([0-9a-f]+) \w ' + re.escape(name) + '$', out, re.M).group(1), 16)
 
@@ -50,8 +50,10 @@ class Qemu:
     def __init__(self, img, args=(), wav=None):
         self.tmp = tempfile.mkdtemp(prefix='retro-qm-')
         mon = os.path.join(self.tmp, 'mon')
-        cmd = ['qemu-system-i386', '-drive', f'format=raw,file={img},snapshot=on',
-               '-display', 'none', '-monitor', f'unix:{mon},server,nowait', '-no-reboot']
+        cmd = ['qemu-system-i386', '-display', 'none', '-monitor', f'unix:{mon},server,nowait',
+               '-no-reboot']
+        if img:                         # else the test brings its own disks
+            cmd += ['-drive', f'format=raw,file={img},snapshot=on']
         self.proc = subprocess.Popen(cmd + list(args), stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
         for _ in range(200):
@@ -473,7 +475,77 @@ def t_pause_turbo_menu(r, keep):
         q.close()
 
 
-TESTS = [t_boot, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
+BLK_CHECKS = ['the boot disk is found', 'sector 0 has the boot signature',
+              'sector 1 is the kernel in memory', 'a write is refused before blk_allow',
+              '... and changed nothing', '64 sectors written and read back',
+              '200 sectors (more than one command)', 'writes outside the range are refused',
+              'a write that starts outside is refused', 'one read of 200 = two of 100',
+              'a read beyond the disk fails', 'LBA48 above 128 GiB']
+
+
+def blk_image():
+    """boot disk for the disk-driver test kernel: boot sector, that kernel, an empty pack"""
+    subprocess.run(['make', '-s', os.path.join('build', 'blktest.bin')], check=True, cwd=ROOT)
+    os.makedirs(OUT, exist_ok=True)
+    pak, img = os.path.join(OUT, 'empty.pak'), os.path.join(OUT, 'blk.img')
+    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mkpack.py'), '-o', pak], check=True,
+                   stdout=subprocess.DEVNULL)
+    subprocess.run(['sh', os.path.join(ROOT, 'tools/mkimage.sh'), os.path.join(BUILD, 'blktest.bin'),
+                    pak, img], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
+    return img
+
+
+def blk_run(r, args, expect_big):
+    done, results = symbol('blktest_done', 'blktest.elf'), symbol('blktest_result', 'blktest.elf')
+    q = Qemu(None, ['-m', '32'] + args)
+    try:
+        for _ in range(60):
+            time.sleep(0.5)
+            if q.mem(done, 1)[0]:
+                break
+        res = q.mem(results, len(BLK_CHECKS))
+        r.check('the test kernel finished', q.mem(done, 1)[0] == 1)
+        for n, name in enumerate(BLK_CHECKS):
+            if n == 11 and not expect_big:
+                r.check(name + ' (skipped: the disk is small)', res[n] == 3, f'result {res[n]}')
+            else:
+                r.check(name, res[n] == 1, f'result {res[n]}')
+    finally:
+        q.close()
+
+
+def t_ata_plain(r, keep):
+    """the disk driver on a plain IDE disk: finding it, reading, writing only where allowed"""
+    img = blk_image()
+    blk_run(r, ['-drive', f'format=raw,file={img},snapshot=on'], False)
+
+
+def t_ata_decoy(r, keep):
+    """the boot disk is the secondary slave; a disk with another sector 0 is first"""
+    img = blk_image()
+    decoy = os.path.join(OUT, 'decoy.img')
+    with open(decoy, 'wb') as f:
+        f.truncate(4 << 20)
+    blk_run(r, ['-drive', f'format=raw,file={decoy},if=none,id=d0,snapshot=on',
+                '-device', 'ide-hd,drive=d0,bus=ide.0,unit=0',
+                '-drive', f'format=raw,file={img},if=none,id=d1,snapshot=on',
+                '-device', 'ide-hd,drive=d1,bus=ide.1,unit=1,bootindex=1'], False)
+
+
+def t_ata_lba48(r, keep):
+    """a 130 GiB disk: sectors above 2^28 need 48-bit addresses"""
+    img = blk_image()
+    big = os.path.join(OUT, 'big.img')
+    with open(img, 'rb') as src, open(big, 'wb') as dst:
+        dst.write(src.read())
+        dst.truncate(130 << 30)         # sparse: costs no space
+    try:
+        blk_run(r, ['-drive', f'format=raw,file={big},snapshot=on'], True)
+    finally:
+        os.remove(big)
+
+
+TESTS = [t_boot, t_ata_plain, t_ata_decoy, t_ata_lba48, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
          t_sound_hda, t_sound_hda_ich9, t_sound_ac97, t_sound_sb16, t_sound_sb8]
 
 

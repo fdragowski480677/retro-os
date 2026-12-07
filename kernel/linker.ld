@@ -10,6 +10,9 @@ ENTRY(_start)
 /* boot.S leaves BIOS memory info here (see boot/bootinfo.h) */
 bootinfo = 0x500;
 
+/* the boot sector, where the BIOS put it: ata.c finds the boot disk by it */
+bootsector_at_7c00 = 0x7C00;
+
 SECTIONS
 {
     . = 0x10000;

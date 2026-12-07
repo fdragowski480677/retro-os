@@ -36,7 +36,7 @@ KERNEL_OBJ := $(patsubst kernel/%.S,$(BUILD)/kernel/%.o,$(KERNEL_S)) \
 
 # The simulator runs everything except the code that talks to real hardware.
 HW_C    := kernel/kmain.c kernel/idt.c kernel/timer.c kernel/pci.c kernel/audio.c \
-           kernel/hda.c kernel/ac97.c kernel/sb.c
+           kernel/hda.c kernel/ac97.c kernel/sb.c kernel/ata.c
 SIM_SRC := host/sim.c $(filter-out $(HW_C),$(KERNEL_C)) $(GEN_C)
 
 .PHONY: all run run-sound debug sim sim-asan shots test qemu-test fptest cputest clean
@@ -71,6 +71,20 @@ $(BUILD)/kernel.elf: $(KERNEL_OBJ) kernel/linker.ld
 	$(LD) -m elf_i386 -nostdlib --no-warn-rwx-segments -T kernel/linker.ld -o $@ $(KERNEL_OBJ)
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
+	$(OBJCOPY) -O binary $< $@
+
+# A kernel that only tests the disk driver, for tools/qemu_matrix.py
+BLKTEST_OBJ := $(addprefix $(BUILD)/kernel/,entry.o lib.o libgcc64.o pci.o ata.o blk.o video.o \
+                                            gen_font.o gen_palette.o) $(BUILD)/kernel/blktest.o
+
+$(BUILD)/kernel/blktest.o: host/blktest.c $(wildcard kernel/*.h)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/blktest.elf: $(BLKTEST_OBJ) kernel/linker.ld
+	$(LD) -m elf_i386 -nostdlib --no-warn-rwx-segments -T kernel/linker.ld -o $@ $(BLKTEST_OBJ)
+
+$(BUILD)/blktest.bin: $(BUILD)/blktest.elf
 	$(OBJCOPY) -O binary $< $@
 
 # ---- sample programs (assembled with tools/asm6502.py) and the disk pack ---
