@@ -33,6 +33,7 @@ on: interrupts are taken, display lists are followed, sound plays.
 | `bparse/bexec/bexpr/blist/bmem.c`, `fp.c` | Atari BASIC and the math pack | CIO, `bus_read()`, `machine_spend()` |
 | `editor.c`, `screen.c`, `keyboard.c`, `cio.c` | the handlers E: S: K: P: C: and CIO calls from C | CIO's device tables |
 | `display.c`, `memmap.c` | GRAPHICS modes (display list, screen memory); the RAM | |
+| `menu.c` | the F12 menu | `kbd_menu_key()`, `video_machine_line()` |
 
 ## Time
 
@@ -185,6 +186,28 @@ every sector of a two-round job and checks the pack is the old or the new one.
 before each. The C: device and SIOV device $60 take whole records at once;
 START at power on boots the first record; with the motor on, POKEY gets the
 bytes of the records as 600 baud frames in real time.
+
+## The F12 menu
+
+F12 is noticed by the PS/2 interrupt (`kbd_take_menu()`), and `frame_end()`
+in machine.c calls `menu_run()`. The menu is modal and runs inside the frame
+loop, so the machine stands still: no cycle passes while it is open. It reads
+its keys from a ring of its own in keyboard.c (`kbd_menu_key()`); the program
+sees none of them, and what was held when it opened counts as released.
+
+It is a 40 x 25 grid of characters in the middle of the picture, the part
+every screen shows. After every key `compose()` makes the grid from scratch
+from the current page, and `draw()` renders the rows that changed over a
+dimmed copy of what the picture showed (`video_machine_save()`), line by line
+through `video_machine_line()`, so any colour depth and screen size work.
+Closing it writes the saved picture back. While it is open the sound is
+muted (`audio_set_paused()`); the volume is a setting of audio.c.
+
+Actions that start something else (a program, RESET, a cold start) leave the
+menu first, then jump through the machine's usual `machine_run()` /
+`machine_reset()`. In the host simulator the keys come from the script (`{F12}`,
+`{UP}`, `{RET}`, letters ...) and the text dump is the menu's own grid, so
+nothing waits for a person.
 
 ## Pictures and PEEK/POKE
 

@@ -26,7 +26,7 @@ python3). No cross compiler and no nasm are needed.
 make            # -> build/os.img, a bootable 1 MiB disk image
 make run        # boot it in QEMU
 make run-sound  # ... with a Sound Blaster (make run-sound AUDIO=alsa etc.)
-make test       # floating point, 51 BASIC, 30 machine, 37 BASIC-on-hardware, sound checks
+make test       # every check that runs on the host: CPU, chips, BASIC, disks, tapes, the menu, sound
 make shots      # screenshots of demo sessions, no QEMU needed
 ```
 
@@ -91,13 +91,16 @@ the ROM font from 57344, change it, `POKE 756`.
 
 **Devices.**
 - `E:` screen editor, `S:` screen, `K:` keyboard.
-- `C:` is a cassette recorder that records into RAM. `CSAVE` and `CLOAD` work
-  with the beep-and-press-a-key prompts, until you power off the PC.
+- `C:` is the cassette recorder, with real `.CAS` tape images. `CSAVE` and
+  `CLOAD` work with the beep-and-press-a-key prompts; a tape you record is
+  kept on the boot disk as `TAPE001.CAS` and so on.
 - `P:` has no printer attached, so `LPRINT` gives `ERROR-   138` after the
   timeout.
-- `D:` is the boot disk, read-only (see *Running Atari programs*). Opening a
-  file for writing gives `ERROR-   144`, a missing one `ERROR-   170`.
-  With no files on the disk `D:` gives `ERROR-   130`.
+- `D:` and `D1:`-`D4:` are disks (see *Running Atari programs*). `D1:` with
+  no disk image in the drive is the file area of the boot disk, which you
+  can read and write; a mounted `.ATR`/`.XFD` image holds a DOS 2.0/2.5 file
+  system. A missing file gives `ERROR-   170`, a write protected disk
+  `ERROR-   144`.
 - `DOS` opens the disk menu, or the Self Test if the disk is empty. `BYE`
   opens the Self Test.
 
@@ -113,8 +116,9 @@ original game, is included (source in `samples/`).
 | file | what |
 |---|---|
 | `.XEX .COM .EXE .OBJ` | binary files |
-| `.ATR` | boot disks |
-| `.CAR .ROM` | cartridges: standard 8K/16K and several bank-switched kinds |
+| `.ATR .XFD` | disk images: boot disks, DOS disks and data disks |
+| `.CAR .ROM` | cartridges: 2K to 16K and many bank-switched kinds |
+| `.CAS` | cassette tapes (a boot tape starts, others go into the recorder for `CLOAD`) |
 | `.BAS .LST` | BASIC programs (SAVEd / LISTed) |
 
 They run on the same machine BASIC runs on, a 6502 with ANTIC, GTIA, POKEY
@@ -126,8 +130,29 @@ a `.ATR` started with a plain letter) it boots like on a real 65XE; start an
 goes to its menu. F5 is RESET, Shift+F5 (or the end of the program) brings
 BASIC back with your program still there.
 
+What you save on `D1:` from BASIC (`SAVE "D:NAME.BAS"`, `CSAVE`, files you
+write) is written back to the boot disk a second later and survives a
+restart. `tools/mkpack.py list build/os.img` shows the files on an image.
+
 `tools/asm6502.py` assembles your own programs. Files in `games/` are not
 part of the repository.
+
+### The F12 menu
+
+F12 stops the machine and draws a menu over its picture; the machine goes on
+exactly where it stopped when you close it with F12 (Esc goes back a page).
+Sound is muted while it is open.
+
+- **Programs and disks**: the files on the boot disk with their kind and
+  size; Enter runs one (Shift+Enter starts a DOS disk with BASIC), a letter
+  jumps to the next file that starts with it, 1-4 puts a disk image in that
+  drive. BASIC programs are typed into BASIC for you.
+- **Disk drives** D1:-D4:: put a disk in or take it out, P write protects it,
+  B makes a blank formatted disk, S saves a disk into the boot disk.
+- **Cassette** and **Cartridge**: put in, take out, rewind.
+- **Settings**: PAL or NTSC, volume, joystick 1 on W A S D, swapping the
+  joysticks, BASIC on or off (a cold start).
+- RESET, cold start, leave the program, close.
 
 ### Sound
 
@@ -202,14 +227,17 @@ Hold OPTION while switching on (Shift+F5) and BASIC stays off.
 ### What is different from a real 65XE
 
 - BASIC itself is not 6502 code: it runs in C inside a trap at the start of
-  its ROM. It spends the time a statement would take (one flat figure for
-  now), so timing loops are only roughly right.
-- Sound changes are placed to the scan line, not to the exact cycle, and
-  GTIA's console speaker and two-tone mode are silent. Full sound needs a
-  sound card: Intel HD Audio, AC'97 or a Sound Blaster; without one, the PC
-  speaker plays one voice.
-- The disk is read-only, there is no DOS on it, and the cassette is RAM.
-- Speed differs from a 1.77 MHz 6502.
+  its ROM. It spends the time a statement would take from a table of costs
+  (`kernel/bcost.c`), so timing loops are close to the original but not
+  exact.
+- Full sound needs a sound card: Intel HD Audio, AC'97 or a Sound Blaster;
+  without one, the PC speaker plays one voice.
+- There is no real DOS on the boot disk: the `D:` handler is built in. It
+  reads and writes DOS 2.0/2.5 disk images, but programs that bring their own
+  disk operating system must boot it from an `.ATR`.
+- The disks and tape are images in memory, written to the boot disk a
+  second after the last change; a PC with no ATA disk (only AHCI or USB)
+  keeps nothing across a restart.
 
 ---
 
@@ -262,11 +290,13 @@ docs/DESIGN.md has the details.
 | `kernel/pokeysnd.c` | POKEY sound synthesis |
 | `kernel/audio.c` `hda.c` `ac97.c` `sb.c` `pci.c` | sound cards: Intel HD Audio, AC'97, Sound Blaster (and the PCI bus) |
 | `kernel/blk.h` `ata.c` | the boot disk through ATA, written only where allowed |
-| `kernel/cpu6502.c` `machine.c` `antic.c` | the 6502 machine: CPU, bus, POKEY/PIA, ANTIC/GTIA |
+| `kernel/cpu6502.c` `machine.c` `antic.c` `gtia.c` `pokey.c` `pia.c` | the 6502 machine: CPU, bus, ANTIC, GTIA, POKEY, PIA |
 | `kernel/xos.c` | the OS ROM: reset, CIO, SIO, interrupts, booting |
-| `kernel/pack.c` `diskmenu.c` | drive D1: and the DOS menu |
+| `kernel/sio.c` `dos.c` `tape.c` `cart.c` | disk drives, the D: device, the cassette recorder, cartridges |
+| `kernel/pack.c` `filekind.c` `diskmenu.c` | the files on the boot disk (drive D1:), what kind each is, the `DOS` menu |
+| `kernel/menu.c` | the F12 menu |
 | `kernel/fp.c` | the BCD floating point package |
-| `kernel/bparse.c` `blist.c` `bexpr.c` `bexec.c` `bmem.c` | Atari BASIC |
+| `kernel/bparse.c` `blist.c` `bexpr.c` `bexec.c` `bmem.c` `bcost.c` | Atari BASIC, and what its statements cost in time |
 | `kernel/selftest.c` | the Self Test |
 | `kernel/kmain.c` `idt.c` `isr.S` `timer.c` `kjmp.S` | power on, PC interrupts, timer, setjmp |
 | `font/atascii.txt` | the character set as editable ASCII art |
@@ -285,7 +315,9 @@ The simulator types a script of keys (`{RET}`, `{BREAK}`, `{RESET}`,
 `{START}`, `{WAIT 50}`, ...) into the real OS and BASIC code. `host/test.sh`
 checks the text on the screen afterwards; `host/mtest.sh` does the same for
 6502 programs, and `host/utest.sh` for BASIC programs that use the hardware
-(`USR`, players, display lists and interrupts, handlers in `HATABS`). With `RETRO_WAV=out.wav` set, the simulator records the
+(`USR`, players, display lists and interrupts, handlers in `HATABS`),
+`host/dtest.sh` for the disk drives and `D:`, `host/ctest.sh` for the cassette,
+and `host/menutest.sh` for the F12 menu. With `RETRO_WAV=out.wav` set, the simulator records the
 sound, and `host/stest.sh` measures its pitch. `host/sndtest.c` checks the
 synthesizer alone.
 
