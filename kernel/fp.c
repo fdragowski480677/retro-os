@@ -457,7 +457,7 @@ static int from_double(fp_t *r, double v)
     int neg = v < 0;
     if (neg)
         v = -v;
-    if (v < 1e-98) {
+    if (v < 0.99999999995e-98) {          /* rounds to 1E-98 or more */
         fp_zero(r);
         return 0;
     }
