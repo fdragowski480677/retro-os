@@ -423,22 +423,22 @@ static int st_print(int allow_iocb)
     if (allow_iocb && at() == '#') {
         if (!iocb())
             return 0;
-        if (ch(','))
-            emit(T_COMMA);
-        else if (ch(';'))
-            emit(T_SEMI);
+        if (!at_end() && at() != ',' && at() != ';')
+            return 0;
     }
+    int after_item = 0;                     /* two items need a separator between them */
     for (;;) {
         if (at_end())
             return 1;
-        if (ch(',')) { emit(T_COMMA); continue; }
-        if (ch(';')) { emit(T_SEMI); continue; }
+        if (ch(',')) { emit(T_COMMA); after_item = 0; continue; }
+        if (ch(';')) { emit(T_SEMI); after_item = 0; continue; }
+        if (after_item)
+            return 0;
         mark_t m = mark();
-        if (aexp())
+        if (aexp() || (back(m), sexp())) {
+            after_item = 1;
             continue;
-        back(m);
-        if (sexp())
-            continue;
+        }
         return 0;
     }
 }
@@ -725,10 +725,10 @@ int parse_line(const uint8_t *text, int len, unsigned *number, int *toklen)
             pos++;
             reach();
             skip();
-            emit(pos >= inlen ? T_EOL : T_EOS);
+            if (pos >= inlen)               /* a colon must be followed by a statement */
+                return maxpos + 1;
+            emit(T_EOS);
             out[start] = (uint8_t)outn;
-            if (pos >= inlen)
-                break;
             continue;
         }
         if (pos >= inlen) {

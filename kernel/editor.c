@@ -466,10 +466,9 @@ int e_get_record(uint8_t *buf, int max, int *len)
              * 120 characters into a new logical line, as on the Atari. */
             int first = lline_first(ROW), last = lline_last(ROW), n = 0;
             int from_row = first, from_col = lmargin(), end = last;
-            if (input_row >= 0) {
+            if (input_row >= first && input_row <= last) {   /* still on that line */
                 from_row = input_row;
                 from_col = input_col;
-                end = lline_last(input_row);
             }
             for (int r = from_row; r <= end; r++)
                 for (int col = r == from_row ? from_col : lmargin(); col <= rmargin() && n < max; col++)

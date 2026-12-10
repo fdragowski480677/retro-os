@@ -121,6 +121,8 @@ static uint16_t find_line(unsigned number, int err)
 
 static void goto_line(unsigned number)
 {
+    if (number >= DIRECT_LINE)
+        basic_throw(E_LINE32K);
     line_addr = find_line(number, E_NOLINE);
     stmt_off = 3;
     jumped = 1;
@@ -132,6 +134,15 @@ static int iocb_number(void)               /* after T_HASH */
     if (n > 7)
         basic_throw(E_DEVNUM);
     return (int)n;
+}
+
+/* The IOCB of every statement except PRINT and INPUT: #0 belongs to the editor */
+static int iocb_channel(void)
+{
+    int n = iocb_number();
+    if (n == 0)
+        basic_throw(E_DEVNUM);
+    return n;
 }
 
 static void io(int err)
@@ -221,9 +232,7 @@ static void st_print(int iocb)
 {
     if (vmem[tp] == T_HASH) {
         tp++;
-        iocb = iocb_number();
-        if (vmem[tp] == T_COMMA || vmem[tp] == T_SEMI)
-            tp++;
+        iocb = iocb_number();               /* a comma after it is a tab, as anywhere */
     }
     print_col = 0;
     int dangling = 0;
@@ -450,6 +459,8 @@ static void st_next(void)
 
 static void gosub(unsigned target)
 {
+    if (target >= DIRECT_LINE)
+        basic_throw(E_LINE32K);
     uint16_t dest = find_line(target, E_NOLINE);
     unsigned line = current_line();
     uint8_t e[4] = { 0, (uint8_t)line, (uint8_t)(line >> 8), (uint8_t)next_off };
@@ -568,6 +579,8 @@ static void st_list(void)
     }
     if (!at_end()) {
         from = to = eval_int();
+        if (from >= DIRECT_LINE)
+            basic_throw(E_LINE32K);
         if (vmem[tp] == T_COMMA) {
             tp++;
             to = eval_int();
@@ -753,6 +766,8 @@ static void statement(uint8_t s)
     case S_READ:     st_read(); break;
     case S_RESTORE:
         data_line = at_end() ? 0 : eval_int();
+        if (data_line >= DIRECT_LINE)
+            basic_throw(E_LINE32K);
         data_off = 0;
         break;
     case S_IF:       st_if(); break;
@@ -874,7 +889,7 @@ static void statement(uint8_t s)
         break;
     case S_OPEN:
         expect(T_HASH);
-        a = (unsigned)iocb_number(); comma();
+        a = (unsigned)iocb_channel(); comma();
         b = eval_int(); comma();
         c = eval_int(); comma();
         spec_of(&spec);
@@ -882,11 +897,11 @@ static void statement(uint8_t s)
         break;
     case S_CLOSE:
         expect(T_HASH);
-        io(cio_close(iocb_number()));
+        io(cio_close(iocb_channel()));
         break;
     case S_GET: {
         expect(T_HASH);
-        int n = iocb_number();
+        int n = iocb_channel();
         comma();
         uint8_t v;
         io(cio_get(n, &v));
@@ -895,7 +910,7 @@ static void statement(uint8_t s)
     }
     case S_PUT: {
         expect(T_HASH);
-        int n = iocb_number();
+        int n = iocb_channel();
         comma();
         a = eval_int();
         if (a > 255)
@@ -905,7 +920,7 @@ static void statement(uint8_t s)
     }
     case S_STATUS: {
         expect(T_HASH);
-        int n = iocb_number();
+        int n = iocb_channel();
         comma();
         int st = cio_status(n);
         store_uint(st ? (unsigned)st : 1);
@@ -913,7 +928,7 @@ static void statement(uint8_t s)
     }
     case S_NOTE: {                      /* NOTE #n,sector,byte */
         expect(T_HASH);
-        int n = iocb_number();
+        int n = iocb_channel();
         unsigned sector, byte;
         comma();
         io(cio_note(n, &sector, &byte));
@@ -924,7 +939,7 @@ static void statement(uint8_t s)
     }
     case S_POINT: {                     /* POINT #n,sector,byte */
         expect(T_HASH);
-        int n = iocb_number();
+        int n = iocb_channel();
         comma();
         a = eval_int(); comma();
         b = eval_int();
@@ -934,7 +949,7 @@ static void statement(uint8_t s)
     case S_XIO: {
         a = eval_int(); comma();
         expect(T_HASH);
-        int n = iocb_number(); comma();
+        int n = iocb_channel(); comma();
         b = eval_int(); comma();
         c = eval_int(); comma();
         spec_of(&spec);

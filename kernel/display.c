@@ -60,7 +60,7 @@ int display_bpp(void)             { return d.m->text ? 8 : d.m->bpp; }
 
 /* ---- opening a mode -------------------------------------------------------
  * Same arithmetic as the OS: the playfield ends at RAMTOP, the display list
- * sits just below it (or below the next page down for the big modes), and
+ * sits just below it (or below the page the screen starts in, for the big modes), and
  * MEMTOP ends one byte below the display list. In GRAPHICS 0 with RAMTOP
  * $A0 that gives screen $9C40 (40000), display list $9C20 (39968) and
  * MEMTOP $9C1F (39967). */
@@ -108,7 +108,7 @@ int display_open(int mode, int split, int clear)
 
     uint16_t savmsc = (uint16_t)(ramtop - m->pf_size);
     int lines = split ? m->lines_split : m->lines;
-    uint16_t base = m->hop ? (uint16_t)((savmsc & 0xFF00) - 0x100) : savmsc;
+    uint16_t base = m->hop ? (uint16_t)(savmsc & 0xFF00) : savmsc;
     int dl_size = 8 + lines + (split ? 6 : 0) + ((m->hop & 0x20) ? 3 : 0);
     uint16_t dl = (uint16_t)(base - dl_size);
     if ((uint16_t)(dl - 1) < peekw(APPMHI))
