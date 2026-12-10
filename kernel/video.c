@@ -173,6 +173,24 @@ void video_machine_line(int y, const uint8_t *px)
     repeat_rows(row, (to - from) * 4, m_scale);
 }
 
+void video_machine_visible(int *x, int *y, int *w, int *h)
+{
+    *x = m_cx;
+    *y = m_cy;
+    *w = m_w;
+    *h = m_h;
+}
+
+void video_machine_save(uint8_t dst[MACH_PIC_H][MACH_PIC_W])
+{
+    for (int y = 0; y < MACH_PIC_H; y++) {
+        if (shown_valid[y])
+            memcpy(dst[y], shown[y], MACH_PIC_W);
+        else
+            memset(dst[y], 0, MACH_PIC_W);
+    }
+}
+
 void video_machine_border(uint8_t c)
 {
     if (c == m_border)

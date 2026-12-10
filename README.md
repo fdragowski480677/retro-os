@@ -162,7 +162,7 @@ noise imitated by wobbling the pitch.
 | F7 or Pause | BREAK |
 | F9 | pause (again, or RESET, to go on) |
 | F10 | run without waiting for the next frame, while held |
-| F12 | reserved for the menu (not there yet) |
+| F12 | the menu: programs and disks, drives D1-D4, cassette, cartridge, settings (PAL/NTSC, volume, joysticks, BASIC on/off), RESET, cold start |
 | Ctrl+letter, Ctrl+, . ; | graphics characters, as on the Atari |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | stop/start output / bell / end of file |
 

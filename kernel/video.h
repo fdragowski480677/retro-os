@@ -19,6 +19,11 @@ extern const uint8_t atari_palette256[256][3];  /* generated: build/gen/palette.
 void video_init(void);
 void video_machine_line(int y, const uint8_t *px);         /* MACH_PIC_W pixels */
 void video_machine_border(uint8_t color);                  /* outside the picture */
+/* The part of the picture the screen shows, in picture pixels (all of it
+ * unless the screen is smaller), and a copy of what it shows now (lines not
+ * drawn yet are black), for the menu to draw over. */
+void video_machine_visible(int *x, int *y, int *w, int *h);
+void video_machine_save(uint8_t dst[MACH_PIC_H][MACH_PIC_W]);
 
 /* Fatal: white text on red, straight into the frame buffer; never returns.
  * video_low_memory() is entry.S's, before memory is cleared. */

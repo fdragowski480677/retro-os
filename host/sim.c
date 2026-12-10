@@ -14,6 +14,8 @@
  *   {RET} {UP} {DOWN} {LEFT} {RIGHT} {CLR} {BS} {DEL} {INS} {DELLINE}
  *   {INSLINE} {TAB} {ESC} {INV} {CAPS} {CTRL-x}       keys
  *   {BREAK} {RESET} {COLD} {START} {SELECT} {OPTION} {HELP}
+ *   {F12}      open the menu (or close it); {PGUP} {PGDN} {HOME} {END} are menu keys
+ *              (in the menu {UP} {DOWN} {LEFT} {RIGHT} {RET} {ESC} and letters work too)
  *   {COLD OPTION}  switch off and on with OPTION held (BASIC stays off)
  *   {COLD START}   ... with START held (boots the tape in the recorder; with BASIC
  *                  in, BASIC starts after it, so a boot tape wants {COLD START+OPTION})
@@ -49,6 +51,7 @@
 #include "basic.h"
 #include "keyboard.h"
 #include "machine.h"
+#include "menu.h"
 #include "memmap.h"
 #include "blk.h"
 #include "pack.h"
@@ -56,6 +59,7 @@
 #include "tape.h"
 #include "pokeysnd.h"
 #include "sound.h"
+#include "audio.h"
 #include "antic.h"
 #include "video.h"
 
@@ -67,6 +71,9 @@ void sim_kbd_init(void);
 void sim_set_consol(int bits);
 void sim_set_stick(int bits, int trig);
 void sim_request_reset(int how);
+void sim_request_menu(void);
+void sim_menu_key(int mk);
+int  sim_menu_open(void);
 void sim_set_shift(int on);
 
 /* ---- fake hardware ------------------------------------------------------ */
@@ -142,12 +149,26 @@ static void wav_open(void)
     atexit(wav_close);
 }
 
+/* what audio.c does on a PC: the menu's volume and mute, applied to the recording */
+static int sim_volume = 10, sim_paused;
+const char *audio_name(void) { return "SIMULATED CARD"; }
+void audio_set_volume(int level) { sim_volume = level < 0 ? 0 : level > 10 ? 10 : level; }
+int  audio_get_volume(void) { return sim_volume; }
+void audio_set_paused(int on) { sim_paused = on; }
+
 static void wav_frame(void)
 {
     uint8_t buf[POKEYSND_RATE / 50];
     if (!wav)
         return;
-    sound_pull(buf, sizeof buf);
+    if (sim_paused) {
+        memset(buf, 128, sizeof buf);
+    } else {
+        sound_pull(buf, sizeof buf);
+        int gain = sim_volume * sim_volume * 256 / 100;
+        for (unsigned i = 0; i < sizeof buf; i++)
+            buf[i] = (uint8_t)(128 + ((buf[i] - 128) * gain >> 8));
+    }
     wav_bytes += (uint32_t)fwrite(buf, 1, sizeof buf, wav);
 }
 
@@ -294,7 +315,12 @@ static void write_text(const char *path)
         perror(path);
         exit(1);
     }
-    write_text_machine(f);
+    char row[41];
+    if (menu_text(0, row)) {                /* the F12 menu is open: its text, not the machine's */
+        for (int r = 0; menu_text(r, row); r++)
+            fprintf(f, "%s\n", row);
+    } else
+        write_text_machine(f);
     fclose(f);
 }
 
@@ -388,6 +414,17 @@ static void next_event(int may_type)
     if (!strncmp(tok, "WAIT ", 5)) { wait_frames = atoi(tok + 5); last_was_wait = 1; return; }
     if (!strcmp(tok, "SNAP"))   { snapshot(); return; }
     if (!strcmp(tok, "BREAK"))  { kbd_break(); return; }
+    if (!strcmp(tok, "F12")) {              /* opens the menu, or closes it */
+        if (sim_menu_open())
+            sim_menu_key(MK_CLOSE);
+        else
+            sim_request_menu();
+        return;
+    }
+    if (!strcmp(tok, "PGUP") || !strcmp(tok, "PGDN") || !strcmp(tok, "HOME") || !strcmp(tok, "END")) {
+        sim_menu_key(tok[0] == 'P' ? (tok[2] == 'U' ? MK_PGUP : MK_PGDN) : tok[0] == 'H' ? MK_HOME : MK_END);
+        return;
+    }
     if (!strcmp(tok, "RESET") || !strcmp(tok, "COLD")) {
         sim_request_reset(tok[0] == 'R' ? 1 : 2);
         return;
@@ -458,7 +495,7 @@ void sim_machine_frame(void)
     }
     settled = 0;
     stuck = vmem[CH] == 0xFF ? 0 : stuck + 1;
-    next_event(!stuck || stuck > 200);
+    next_event(!stuck || stuck > 200 || sim_menu_open());
 }
 
 static char *read_file(const char *path)

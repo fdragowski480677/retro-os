@@ -26,6 +26,7 @@ int  machine_run(const char *name, const uint8_t *data, uint32_t len, int with_b
 void machine_reset(int how) __attribute__((noreturn));  /* 1 = RESET key, 2 = off and on */
 void machine_stop(int reason) __attribute__((noreturn)); /* the program is over: see machine_run() */
 int  machine_nested(void);        /* C code is waiting for 6502 code */
+int  machine_has_medium(void);    /* a program medium is in (BASIC's RAM is saved) */
 void machine_rerun(uint16_t pc);  /* leave all C code and go on at pc */
 
 void machine_key(int code);       /* keyboard.c: an Atari key code */

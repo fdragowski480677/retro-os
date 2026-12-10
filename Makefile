@@ -212,6 +212,7 @@ test: $(BUILD)/kindtest $(BUILD)/carttest $(BUILD)/packtest $(BUILD)/sim $(BUILD
 	sh host/dtest.sh $(BUILD)/sim
 	sh host/ctest.sh $(BUILD)/sim
 	sh host/stest.sh $(BUILD)/sim
+	sh host/menutest.sh $(BUILD)/sim
 
 qemu-test: $(BUILD)/os.img
 	$(PYTHON) tools/qemu_matrix.py

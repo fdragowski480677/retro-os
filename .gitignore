@@ -3,3 +3,5 @@ build/
 # your own Atari programs: not part of the repository
 games/*
 !games/README.txt
+__pycache__/
+*.pyc
