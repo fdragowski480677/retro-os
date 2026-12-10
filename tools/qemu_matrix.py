@@ -64,8 +64,19 @@ class Qemu:
                 break
             time.sleep(0.05)
         self.s = socket.socket(socket.AF_UNIX)
-        self.s.connect(mon)
-        self._prompt()
+        try:
+            for _ in range(200):        # a loaded host starts QEMU slowly
+                try:
+                    self.s.connect(mon)
+                    break
+                except (ConnectionRefusedError, FileNotFoundError):
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError('QEMU did not open its monitor')
+            self._prompt()
+        except BaseException:           # nobody will call close() on a half-made object
+            self.proc.kill()
+            raise
 
     def _prompt(self):
         data = b''
@@ -171,9 +182,22 @@ def frame_rates(q, vmem, windows, seconds):
 
 # ---- the tests --------------------------------------------------------------
 
+class Skip(Exception):
+    """a test that cannot say anything on this host right now"""
+
+
+def need_quiet_host(what):
+    """Frame rates need CPU time: with the host busy they measure the host.
+    Say so, instead of failing (or passing) for the wrong reason."""
+    load, cores = os.getloadavg()[0], os.cpu_count() or 1
+    if load > cores / 2:
+        raise Skip(f'{what}: the host is busy (load {load:.1f} on {cores} cores); '
+                   f'run it again when it is quiet')
+
+
 class Result:
     def __init__(self, name):
-        self.name, self.ok, self.notes = name, True, []
+        self.name, self.ok, self.notes, self.skipped = name, True, [], None
 
     def check(self, what, ok, detail=''):
         if not ok:
@@ -199,6 +223,7 @@ def t_boot(r, keep):
 
 
 def speed(r, keep, cpu, label):
+    need_quiet_host('frame rate')
     files = []
     assemble('clock.asm', 'CLOCK.XEX', files)
     img = make_image(files, 'clock')
@@ -434,6 +459,7 @@ def t_joysticks(r, keep):
 
 def t_pause_turbo_menu(r, keep):
     """F9 stops the machine, F10 makes it faster while held, F12 asks for the menu"""
+    need_quiet_host('pause, turbo and the frame rate')
     vmem, menu = symbol('vmem'), symbol('menu_request')
     q = Qemu(keys_program('clk', 'clock.asm', 'CLOCK.XEX'), ['-m', '64'])
     try:
@@ -659,10 +685,15 @@ def main():
         r = Result(t.__name__[2:])
         try:
             t(r, args.k)
+        except Skip as e:
+            r.skipped = str(e)
         except Exception as e:
             r.check('ran to the end', False, repr(e))
         with lock:
             results.append(r)
+            if r.skipped:
+                print(f"SKIP {r.name}: {r.skipped}")
+                return
             print(f"{'ok  ' if r.ok else 'FAIL'} {r.name}: {t.__doc__.strip()}")
             for n in r.notes:
                 print('       ' + n)
@@ -679,9 +710,10 @@ def main():
             th.join()
     for t in alone:
         run(t)
-    bad = sum(not r.ok for r in results)
-    print(f'qemu: {len(results) - bad} passed, {bad} failed')
-    sys.exit(bad != 0)
+    skipped = sum(1 for r in results if r.skipped)
+    bad = sum(not r.ok for r in results if not r.skipped)
+    print(f'qemu: {len(results) - bad - skipped} passed, {bad} failed, {skipped} skipped (host busy)')
+    sys.exit(1 if bad else 3 if skipped else 0)
 
 
 if __name__ == '__main__':
