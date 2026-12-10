@@ -108,6 +108,11 @@ check 'T=PEEK(19)*256+PEEK(20):FOR I=1 TO 1000:NEXT I:D=PEEK(19)*256+PEEK(20)-T:
 # ... and the cost follows the work: 100 SINs take far longer than a loop of nothing
 check 'T=PEEK(19)*256+PEEK(20):FOR I=1 TO 100:X=SIN(I):NEXT I:D=PEEK(19)*256+PEEK(20)-T:? "OK";D>=50{RET}{WAIT 400}' 'OK1'
 
+# math pack: underflow is zero, a zero exponent is no exponent, ZFR0 clears FR0 only (it is LDX #FR0 before ZF1)
+check '? 10^-99;" ";EXP(-1000){RET}'          '0 0'
+check '? 1E0{RET}'                            'ERROR-   ? 1E0'
+check 'POKE 1536,32:POKE 1537,68:POKE 1538,218:POKE 1539,96{RET}POKE 212,64:POKE 213,1:POKE 214,7:X=USR(1536):? PEEK(212);PEEK(213);PEEK(214){RET}' '007'
+
 rm -f "$OUT.png" "$OUT.txt" "$OUT.err"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -320,7 +320,7 @@ int fp_parse(const uint8_t *s, int len, int *pos, fp_t *r, int allow_sign)
             e = e * 10 + (s[q++] - '0');
             edigits++;
         }
-        if (edigits) {
+        if (e) {                            /* an exponent of zero is not taken as one */
             exp10 += eneg ? -e : e;
             p = q;
         }
@@ -667,14 +667,20 @@ int fp_pow(fp_t *r, const fp_t *a, const fp_t *b)
     if (y == d_floor(y) && y <= 1e6 && y >= -1e6) {
         long long n = (long long)(y < 0 ? -y : y);
         double result = 1, base = x;
+        double big = y < 0 ? 1e150 : 1e99;      /* x^-y that is too big just underflows */
         for (; n; n >>= 1) {
             if (n & 1)
                 result *= base;
             base *= base;
-            if (result > 1e99 || result < -1e99)
+            if (result > big || result < -big) {
+                if (y < 0) {
+                    fp_zero(r);
+                    return 0;
+                }
                 return FP_ERR_FP;
-            if (base > 1e99 || base < -1e99)
-                base = 1e99 * (base < 0 ? -1 : 1);
+            }
+            if (base > big || base < -big)
+                base = big * (base < 0 ? -1 : 1);
         }
         return from_double(r, y < 0 ? 1 / result : result);
     }

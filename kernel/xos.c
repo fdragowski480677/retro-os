@@ -294,6 +294,11 @@ static void build_rom(void)
     /* math pack */
     for (int i = 0; i < FP_N; i++) {
         at = fp_entry[i];
+        if (i == FP_ZFR0) {                 /* LDX #FR0, then on into ZF1 as in the original */
+            emit(0xA2);
+            emit(FR0);
+            continue;
+        }
         stub((uint8_t)(T_FP + i), 1);
     }
 
@@ -1001,12 +1006,13 @@ static void math_trap(int fn)
         set_carry(0);
         return;
     }
-    case FP_ZFR0:
-        memset(vmem + FR0, 0, 6);
-        return;
-    case FP_ZF1:
+    case FP_ZF1:                            /* six zero bytes at page 0 + X; leaves A=0, Y=0, X+6 */
         for (int i = 0; i < 6; i++)
             vmem[(uint8_t)(cpu.x + i)] = 0;
+        cpu.a = 0;
+        cpu.y = 0;
+        cpu.x = (uint8_t)(cpu.x + 6);
+        cpu.p = (uint8_t)((cpu.p | FLAG_Z) & ~FLAG_N);
         return;
     case FP_FSUB: err = fp_sub(&r, &a, &b); break;
     case FP_FADD: err = fp_add(&r, &a, &b); break;
