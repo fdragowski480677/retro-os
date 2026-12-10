@@ -22,8 +22,12 @@ on: interrupts are taken, display lists are followed, sound plays.
 | `pokey.c` | timers, IRQ, keyboard, paddles, random, serial port | events, `sound_poke()` |
 | `pokeysnd.c` | sound samples from POKEY register writes | `pokeysnd_render()` |
 | `pia.c` | joysticks, banking (PORTB), SIO control lines | `sio_line_*()` |
-| `sio.c` | disk drives D1:-D4: and the serial bus | `pokey_serial_in()`, `sio_command_frame()` |
-| `cart.c` | cartridges | `cart_read/write/control` |
+| `sio.c` | disk drives D1:-D4: (ATR/XFD images) and the serial bus | `pokey_serial_in()`, `sio_command_frame()`, `sio_byte_out()` |
+| `dos.c` | the D: device: DOS 2.0/2.5 files on a mounted disk, or the pack on D1: | CIO's device table, `disk_read/write` |
+| `pack.c`, `blk.h` | the pack of files on the boot disk, saved back lazily | `blk_write()`, `pack_service()` |
+| `tape.c` | the cassette recorder: .CAS tapes, C:, the bit stream | `pokey_serial_in()`, `EV_TAPE` |
+| `cart.c` | cartridges, one table of types | `cart_read/write/control` |
+| `filekind.c` | what kind of program a file is | `file_kind()` |
 | `machine.c` | bus, memory banking, time, frames | |
 | `xos.c` | the OS: reset, interrupts, CIO, SIO, booting | trap opcodes |
 | `bparse/bexec/bexpr/blist/bmem.c`, `fp.c` | Atari BASIC and the math pack | CIO, `bus_read()`, `machine_spend()` |
@@ -149,6 +153,38 @@ to HATABS, which CIO calls like any other). A K: or E: read with no key
 sets the PC back on the handler's trap after letting some cycles pass, so
 the interrupts go on, and the handler is tried again: that is the only way
 of waiting for a key.
+
+## Disks, tapes, cartridges
+
+**The SIO bus.** `sio.c` answers in two ways that run the same drive
+commands. SIOV (`sio_command_frame()`) is the whole transaction at once. A
+program that drives POKEY itself gets the real protocol: the command line
+(PIA CB2, `sio_line_command()`), a 5-byte frame arriving through
+`sio_byte_out()`, then ACK or NAK, an optional data frame each way, a
+complete or error byte, scheduled with `mach_schedule(EV_SIO ...)` and sent
+with `pokey_serial_in()` at 19200 baud (as fast as the command was sent, for a
+high speed command) with the pauses of a real drive. Without a mounted
+image D1: is the pack: it answers status commands and has no sectors.
+
+**D:** is one handler (`dos.c`) behind the device table. On a mounted image
+it is a DOS 2 file system (sector 360 VTOC, 361-368 directory, files as
+chains with 125 data bytes and a 3-byte link); the VTOC is written at every
+change so a disk is consistent between two calls. On D1: without an image it
+is the pack. A file written to the pack is made in memory and put in the
+pack when it is closed.
+
+**The pack** (layout in `pack.h`) lives in RAM at 1 MiB and is written back
+to the boot disk through `blk.h`, only inside its own LBA range, a second
+after the last change, 64 sectors a frame: first the sectors of new file
+data (always into space no valid table uses), then the other of two
+CRC-checked tables with generation + 1. Space freed is not reused before the
+disk has the table that frees it. `host/packtest.c` cuts the power after
+every sector of a two-round job and checks the pack is the old or the new one.
+
+**Tapes.** `tape.c` keeps a tape as a .CAS file: records with the silence
+before each. The C: device and SIOV device $60 take whole records at once;
+START at power on boots the first record; with the motor on, POKEY gets the
+bytes of the records as 600 baud frames in real time.
 
 ## Pictures and PEEK/POKE
 
