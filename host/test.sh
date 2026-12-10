@@ -113,6 +113,9 @@ check '? 10^-99;" ";EXP(-1000){RET}'          '0 0'
 check '? 1E0{RET}'                            'ERROR-   ? 1E0'
 check 'POKE 1536,104:POKE 1537,32:POKE 1538,68:POKE 1539,218:POKE 1540,96{RET}POKE 212,64:POKE 213,1:POKE 224,7:X=USR(1536):? PEEK(212);PEEK(213);PEEK(224){RET}' '007'
 
+check '? EXP(1000){RET}'                       'ERROR-   3'
+check '? 10^100{RET}'                          'ERROR-   11'
+
 rm -f "$OUT.png" "$OUT.txt" "$OUT.err"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

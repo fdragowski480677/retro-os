@@ -267,7 +267,7 @@ static fp_t function(int f)
     case F_ATN:  check(fp_atn(&r, &a, deg_mode)); break;
     case F_COS:  check(fp_cos(&r, &a, deg_mode)); break;
     case F_SIN:  check(fp_sin(&r, &a, deg_mode)); break;
-    case F_EXP:  check(fp_exp(&r, &a)); break;
+    case F_EXP:  check(fp_exp(&r, &a) ? E_VALUE : 0); break;    /* a function: too big is error 3 */
     case F_LOG:  check(fp_log(&r, &a)); break;
     case F_CLOG: check(fp_clog(&r, &a)); break;
     case F_SQR:  check(fp_sqr(&r, &a)); break;
