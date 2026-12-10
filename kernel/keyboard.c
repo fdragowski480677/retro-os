@@ -63,6 +63,39 @@ static volatile int stick_bits;             /* bit 0 up, 1 down, 2 left, 3 right
 static volatile int fire, key_down, reset_request;
 static volatile int pad_bits;               /* keypad joystick, same bits as stick_bits */
 static volatile int stick2_bits, stick2_fire;
+static volatile int menu_open, menu_request, stick2_on, swapped;
+
+/* keys for the menu: a ring, filled by the interrupt handler (or the
+ * simulator's script) and emptied by menu.c */
+static volatile int menu_q[16];
+static volatile unsigned menu_head, menu_tail;
+
+static void menu_push(int key)
+{
+    unsigned next = (menu_head + 1) % 16;
+    if (next != menu_tail) {                /* a full ring drops the key */
+        menu_q[menu_head] = key;
+        menu_head = next;
+    }
+}
+
+int kbd_menu_key(void)
+{
+    if (menu_head == menu_tail)
+        return MK_NONE;
+    int k = menu_q[menu_tail];
+    menu_tail = (menu_tail + 1) % 16;
+    return k;
+}
+
+int kbd_menu_is_open(void) { return menu_open; }
+
+int kbd_take_menu(void)
+{
+    int m = menu_request;
+    menu_request = 0;
+    return m;
+}
 
 int kbd_code_for_char(uint8_t c)
 {
@@ -81,16 +114,21 @@ static void build_tables(void)
 }
 
 int kbd_consol(void)    { return 7 & ~consol_keys; }
-int kbd_trigger(void)   { return fire; }
+int kbd_trigger(void)   { return swapped ? stick2_fire : fire; }
 int kbd_key_down(void)  { return key_down; }
 
 int kbd_stick(void)
 {
-    return 15 & ~(stick_bits | pad_bits);
+    return swapped ? 15 & ~stick2_bits : 15 & ~(stick_bits | pad_bits);
 }
 
-int kbd_stick2(void)    { return 15 & ~stick2_bits; }
-int kbd_trigger2(void)  { return stick2_fire; }
+int kbd_stick2(void)    { return swapped ? 15 & ~(stick_bits | pad_bits) : 15 & ~stick2_bits; }
+int kbd_trigger2(void)  { return swapped ? fire : stick2_fire; }
+
+int  kbd_stick2_enabled(void) { return stick2_on; }
+void kbd_set_swap(int on)     { swapped = on; }
+int  kbd_swapped(void)        { return swapped; }
+int  kbd_reset_pending(void)  { return reset_request; }
 
 const uint8_t *kbd_keydef(void)
 {
@@ -106,7 +144,26 @@ void kbd_break(void)
  * interrupt handler in the OS ROM, as for any key. */
 void kbd_press(int code)
 {
-    machine_key(code);
+    if (!menu_open) {
+        machine_key(code);
+        return;
+    }
+    /* the simulator's script types Atari key codes: turn them into menu keys */
+    switch (code) {
+    case 14 | 0x80: menu_push(MK_UP); return;
+    case 15 | 0x80: menu_push(MK_DOWN); return;
+    case 6 | 0x80:  menu_push(MK_LEFT); return;
+    case 7 | 0x80:  menu_push(MK_RIGHT); return;
+    case 12:        menu_push(MK_ENTER); return;
+    case 28:        menu_push(MK_ESC); return;
+    case 52:        menu_push(MK_BACK); return;
+    case 44:        menu_push(MK_TAB); return;
+    }
+    int c = keydef[(code & 0x3F) + ((code & KEY_SHIFT) ? 64 : 0)];
+    if (c > ' ' && c < 0x7F)
+        menu_push(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    else if (c == ' ')
+        menu_push(' ');
 }
 
 int kbd_take_reset(void)
@@ -205,7 +262,7 @@ static const char shift_map[] =
     "ZXCVBNM<>?\0*\0 ";
 
 static int lshift, rshift, lctrl, rctrl, lalt, extended, pause_skip;
-static int stick2_on, paused, turbo, menu_request;
+static int paused, turbo;
 static int kp0, kp_enter;                   /* the fire keys of the keypad */
 static unsigned pad_held;                   /* keypad keys down: bit n = scan code 0x47 + n */
 static unsigned edge_down;                  /* keys that act once per press */
@@ -251,13 +308,6 @@ static int press_edge(unsigned bit, int down)
     return down && !was;
 }
 
-int kbd_take_menu(void)
-{
-    int m = menu_request;
-    menu_request = 0;
-    return m;
-}
-
 int kbd_paused(void) { return paused; }
 int kbd_turbo(void)  { return turbo; }
 
@@ -300,6 +350,63 @@ static int translate(uint8_t sc, int shift, int ctrl)
     return code_for[c];                     /* includes Atari SHIFT if needed */
 }
 
+/* a key for the menu, from its scan code */
+static void menu_scan(uint8_t sc, int shift)
+{
+    int k = MK_NONE;
+    switch (sc) {
+    case 0x48: k = MK_UP; break;
+    case 0x50: k = MK_DOWN; break;
+    case 0x4B: k = MK_LEFT; break;
+    case 0x4D: k = MK_RIGHT; break;
+    case 0x49: k = MK_PGUP; break;
+    case 0x51: k = MK_PGDN; break;
+    case 0x47: k = MK_HOME; break;
+    case 0x4F: k = MK_END; break;
+    case 0x1C: k = MK_ENTER; break;
+    case 0x01: k = MK_ESC; break;
+    case 0x58: k = MK_CLOSE; break;                 /* F12 again */
+    case 0x0E: k = MK_BACK; break;
+    case 0x0F: k = MK_TAB; break;
+    case 0x39: k = ' '; break;
+    default:
+        if (!extended && sc < sizeof normal_map - 1 && normal_map[sc] > ' ')
+            k = shift ? shift_map[sc] : normal_map[sc];
+        break;
+    }
+    if (k)
+        menu_push(k);
+}
+
+/* nothing is held: what was down when the menu opened or closed */
+static void release_all(void)
+{
+    stick_bits = stick2_bits = pad_bits = 0;
+    pad_held = 0;
+    kp0 = kp_enter = 0;
+    fire = stick2_fire = 0;
+    held_sc = 0;
+    held_code = -1;
+    key_down = 0;
+    pokey_key_set(-1, 0, 0);
+}
+
+void kbd_menu_open(int on)
+{
+    uint32_t flags = irq_save();
+    menu_head = menu_tail = 0;
+    menu_open = on;
+    release_all();
+    irq_restore(flags);
+}
+
+void kbd_set_stick2(int on)
+{
+    stick2_on = on;
+    stick2_bits = 0;
+    kbd_update_leds();
+}
+
 static void keyboard_irq(struct regs *r)
 {
     (void)r;
@@ -323,6 +430,26 @@ static void keyboard_irq(struct regs *r)
     sc &= 0x7F;
     int down = !released;
 
+    if (menu_open && sc != 0x2A && sc != 0x36 && sc != 0x1D && sc != 0x38) {   /* not a modifier */
+        /* The keys that act once per press keep their state while the menu
+         * is open, or the next F12 would find it still "down", and a held F12
+         * would open the menu again as soon as it was closed. */
+        int fresh = 1;
+        if (sc == 0x58)
+            fresh = press_edge(2, down);
+        else if (sc == 0x43)
+            press_edge(1, down);
+        else if (sc == 0x46)
+            press_edge(4, down);
+        if (down && fresh) {
+            if (sc == 0x3F)                                 /* F5 still resets */
+                reset_request = lshift || rshift ? 2 : 1;
+            menu_scan(sc, lshift || rshift);
+        }
+        extended = 0;
+        return;
+    }
+
     switch (sc) {
     case 0x2A: if (!extended) lshift = down; goto done;
     case 0x36: rshift = down; goto done;
@@ -337,15 +464,14 @@ static void keyboard_irq(struct regs *r)
         goto done;
     case 0x44: turbo = down; goto done;     /* F10 */
     case 0x58:                              /* F12 */
-        if (press_edge(2, down))
+        if (press_edge(2, down)) {
             menu_request = 1;
+            paused = 0;                     /* the menu works on a paused machine too */
+        }
         goto done;
     case 0x46:                              /* Scroll Lock: the second joystick */
-        if (!extended && press_edge(4, down)) {
-            stick2_on = !stick2_on;
-            stick2_bits = 0;
-            kbd_update_leds();
-        }
+        if (!extended && press_edge(4, down))
+            kbd_set_stick2(!stick2_on);
         goto done;
     }
     if (stick2_on && !extended) {           /* W A S D */
@@ -499,11 +625,24 @@ int kbd_shift(void)
 static int shift_held;
 int kbd_shift(void) { return shift_held; }
 void sim_set_shift(int on) { shift_held = on; }
-int kbd_take_menu(void) { return 0; }
 int kbd_paused(void) { return 0; }
 int kbd_turbo(void) { return 0; }
 void sim_kbd_init(void) { build_tables(); }
 void sim_set_consol(int bits) { consol_keys = bits; }
 void sim_set_stick(int bits, int trig) { stick_bits = bits; fire = trig; }
 void sim_request_reset(int how) { reset_request = how; }
+
+/* the script's {F12} and the menu's keys that have no Atari key code */
+void sim_request_menu(void) { menu_request = 1; }
+void sim_menu_key(int mk) { menu_push(mk); }
+int  sim_menu_open(void) { return menu_open; }
+
+void kbd_menu_open(int on)
+{
+    menu_head = menu_tail = 0;
+    menu_open = on;
+    stick_bits = pad_bits = stick2_bits = 0;
+}
+
+void kbd_set_stick2(int on) { stick2_on = on; stick2_bits = 0; }
 #endif

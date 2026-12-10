@@ -2,6 +2,7 @@
  * audio.h). */
 #include "audio.h"
 #include "io.h"
+#include "lib.h"
 #include "sound.h"
 #include "hda.h"
 #include "ac97.h"
@@ -45,6 +46,27 @@ static void make_frames(int16_t *out, int n, uint32_t rate)
     }
 }
 
+static int volume = 10, paused;
+
+void audio_set_volume(int level) { volume = level < 0 ? 0 : level > 10 ? 10 : level; }
+int  audio_get_volume(void)      { return volume; }
+void audio_set_paused(int on)    { paused = on; }
+
+/* n stereo frames, at the volume that is set; silence while paused */
+static void make_loud(int16_t *out, int n, uint32_t rate)
+{
+    if (paused) {
+        memset(out, 0, (size_t)n * 4);
+        return;
+    }
+    make_frames(out, n, rate);
+    if (volume == 10)
+        return;
+    int32_t gain = volume * volume * 256 / 100;
+    for (int i = 0; i < 2 * n; i++)
+        out[i] = (int16_t)(out[i] * gain >> 8);
+}
+
 void audio_feed(struct audio_ring *r, uint32_t pos)
 {
     uint32_t mask = r->frames - 1;
@@ -56,7 +78,7 @@ void audio_feed(struct audio_ring *r, uint32_t pos)
     uint32_t n = ahead < r->lead ? r->lead - ahead : 0;
     while (n) {
         uint32_t run = r->frames - r->wr < n ? r->frames - r->wr : n;
-        make_frames(r->buf + 2 * r->wr, (int)run, r->rate);
+        make_loud(r->buf + 2 * r->wr, (int)run, r->rate);
         r->wr = (r->wr + run) & mask;
         n -= run;
     }

@@ -28,6 +28,12 @@ uint8_t inb(uint16_t port)                { (void)port; return 0; }
 void kbd_update_leds(void)                {}
 
 static int frames, reset_in = -1;
+/* the sound card the menu asks about: none */
+const char *audio_name(void) { return 0; }
+void audio_set_volume(int level) { (void)level; }
+int  audio_get_volume(void) { return 10; }
+void audio_set_paused(int on) { (void)on; }
+
 void sim_machine_frame(void)
 {
     ms += 20;

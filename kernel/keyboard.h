@@ -30,6 +30,24 @@ int  kbd_shift(void);            /* a SHIFT key is held (SKSTAT) */
 void kbd_break(void);            /* the BREAK key was pressed */
 const uint8_t *kbd_keydef(void); /* the 192-byte key table (plain, SHIFT, CONTROL) */
 int  kbd_take_menu(void);        /* F12 was pressed since the last call */
+int  kbd_reset_pending(void);    /* RESET was asked for and not yet taken */
+
+/* ---- keys for the menu (menu.c) ----
+ * While the menu is open the keys go to kbd_menu_key() and the machine sees
+ * none of them (what is held when it opens or closes counts as released).
+ * Printable keys are their ASCII code, letters in lower case. */
+enum { MK_NONE = 0, MK_UP = 256, MK_DOWN, MK_LEFT, MK_RIGHT, MK_PGUP, MK_PGDN,
+       MK_HOME, MK_END, MK_ENTER, MK_ESC, MK_BACK, MK_TAB,
+       MK_CLOSE };                  /* F12: close the whole menu */
+void kbd_menu_open(int on);
+int  kbd_menu_is_open(void);
+int  kbd_menu_key(void);         /* the next key, or MK_NONE */
+
+/* joystick settings */
+void kbd_set_stick2(int on);     /* joystick 1 on W A S D (Scroll Lock) */
+int  kbd_stick2_enabled(void);
+void kbd_set_swap(int on);       /* the two joysticks change ports */
+int  kbd_swapped(void);
 int  kbd_paused(void);           /* F9 stopped the machine */
 int  kbd_turbo(void);            /* F10 is held: don't wait for the next frame */
 

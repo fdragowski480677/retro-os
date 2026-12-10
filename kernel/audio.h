@@ -15,6 +15,13 @@ void audio_init(void);
 void audio_tick(void);          /* from the timer interrupt */
 const char *audio_name(void);   /* the card in use, or 0 */
 
+/* The menu's controls. Volume is 0-10 (10 as POKEY makes it, 0 silent, in
+ * between by the square of it, which is how loudness is heard); a paused
+ * machine makes no sound. The PC speaker has neither. */
+void audio_set_volume(int level);
+int  audio_get_volume(void);
+void audio_set_paused(int on);
+
 /* ---- for the drivers ---- */
 
 /* A ring of stereo frames (left, right) that a card plays by DMA. */

@@ -22,6 +22,7 @@
 #include "keyboard.h"
 #include "kjmp.h"
 #include "memmap.h"
+#include "menu.h"
 #include "sound.h"
 #include "video.h"
 #include "lib.h"
@@ -327,6 +328,9 @@ static void frame_end(void)
         machine_stop(MACHINE_POWER);
     pokey_frame();
     pack_service();                     /* changes to the disk pack are written back */
+    menu_frame();                       /* what the menu types for BASIC */
+    if (kbd_take_menu())
+        menu_run();                     /* F12: the machine stands still meanwhile */
 }
 
 static void step(void)
@@ -343,6 +347,7 @@ void machine_stop(int reason)
 {
     if (inserted) {
         inserted = 0;
+        cart_remove();                      /* a cartridge is a medium too: it comes out */
         memcpy(vmem, saved_ram, sizeof vmem);
         xos_medium(-1, 0, 0, 1);
         klongjmp(top, TOP_RESET);
@@ -459,6 +464,11 @@ void delay_ms(uint32_t ms)
 int machine_nested(void)
 {
     return depth;
+}
+
+int machine_has_medium(void)
+{
+    return inserted;
 }
 
 void machine_rerun(uint16_t pc)

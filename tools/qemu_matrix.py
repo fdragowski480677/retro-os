@@ -458,9 +458,9 @@ def t_joysticks(r, keep):
 
 
 def t_pause_turbo_menu(r, keep):
-    """F9 stops the machine, F10 makes it faster while held, F12 asks for the menu"""
+    """F9 stops the machine, F10 makes it faster while held"""
     need_quiet_host('pause, turbo and the frame rate')
-    vmem, menu = symbol('vmem'), symbol('menu_request')
+    vmem = symbol('vmem')
     q = Qemu(keys_program('clk', 'clock.asm', 'CLOCK.XEX'), ['-m', '64'])
     try:
         time.sleep(6)
@@ -496,10 +496,6 @@ def t_pause_turbo_menu(r, keep):
         time.sleep(1.5)
         slow = frame_rates(q, vmem, 1, 3)[0]
         r.check('F10 released: normal again', abs(slow - 49.86) < 1.5, f'{slow:.2f}')
-        r.check('F12 not pressed yet', q.mem(menu, 1)[0] == 0)
-        q.cmd('sendkey f12 100')
-        time.sleep(0.5)
-        r.check('F12 sets the menu flag', q.mem(menu, 1)[0] == 1)
     finally:
         q.close()
 
@@ -667,7 +663,102 @@ def t_video_32(r, keep):
     video(r, keep, 32, 2)
 
 
-TESTS = [t_boot, t_video_auto, t_video_vga, t_video_8, t_video_15, t_video_16, t_video_24, t_video_32, t_ata_plain, t_ata_decoy, t_ata_lba48, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
+def menu_rows(q):
+    """the text of the F12 menu, read from the menu's own grid in guest memory"""
+    raw = q.mem(symbol('chr'), 25 * 40)
+    return [raw[i * 40:(i + 1) * 40].decode('ascii', 'replace').rstrip() for i in range(25)]
+
+
+def menu_key(q, name, wait=0.3):
+    q.cmd(f'sendkey {name} 80')
+    time.sleep(wait)
+
+
+def t_menu(r, keep):
+    """F12 opens the menu over the picture and stops the machine; keys steer it; Esc and F12 close it; a program starts from it"""
+    need_quiet_host('the menu')
+    game = os.path.join(OUT, 'METEORS.XEX')
+    subprocess.run([sys.executable, os.path.join(ROOT, 'tools/asm6502.py'),
+                    os.path.join(ROOT, 'samples/meteors.asm'), '-o', game], check=True)
+    vmem = symbol('vmem')
+    q = Qemu(make_image([game], 'menu'), ['-m', '64'])
+    try:
+        time.sleep(6)
+        bar = atari_rgb(0x36)                       # the menu's title bar
+        w, h, pix = q.shot(None)
+        r.check('no title bar before F12', share(pix, bar, 12) < 0.001)
+        menu_key(q, 'f12', 1.2)
+        w, h, pix = q.shot(os.path.join(OUT, 'menu-open.png') if keep else None)
+        r.check('F12: the menu is drawn over the picture', share(pix, bar, 12) > 0.005, f'{share(pix, bar, 12):.2%}')
+        rows = menu_rows(q)
+        r.check('its main page is there', any('PROGRAMS AND DISKS' in x for x in rows), str(rows[1:6]))
+        t1 = q.mem(vmem + 0x12, 3)
+        time.sleep(2)
+        r.check('the machine stands still behind it', q.mem(vmem + 0x12, 3) == t1)
+        menu_key(q, 'ret')
+        rows = menu_rows(q)
+        r.check('Enter opens the program list', any('METEORS.XEX' in x for x in rows), str(rows[1:5]))
+        menu_key(q, 'esc')
+        r.check('Esc goes back to the main page', any('COLD START' in x for x in rows) or
+                any('COLD START' in x for x in menu_rows(q)))
+        menu_key(q, 'f12', 0.8)
+        w, h, pix = q.shot(None)
+        r.check('F12 closes it', share(pix, bar, 12) < 0.001 and share(pix, atari_rgb(0x94), 4) > 0.3)
+        q.type('? 6*7\n')
+        time.sleep(1.5)
+        r.check('and BASIC goes on where it was', '42' in q.screen_text(vmem))
+        t1 = q.mem(vmem + 0x12, 3)
+        time.sleep(1)
+        r.check('the clock runs again', q.mem(vmem + 0x12, 3) != t1)
+        menu_key(q, 'f12', 1.0)                     # run the game from the menu
+        menu_key(q, 'ret')
+        menu_key(q, 'ret', 3.5)
+        w, h, pix = q.shot(os.path.join(OUT, 'menu-run.png') if keep else None)
+        r.check('a program started from the menu runs', share(pix, atari_rgb(0xC4), 4) > 0.004,
+                f'{share(pix, atari_rgb(0xC4), 4):.2%} game green')
+        menu_key(q, 'f12', 1.0)
+        rows = menu_rows(q)
+        r.check('while it runs the menu offers to leave it', any('LEAVE THE PROGRAM' in x for x in rows))
+    finally:
+        q.close()
+
+
+def t_menu_sound(r, keep):
+    """the menu mutes the sound card while it is open, and its volume setting changes the loudness"""
+    need_quiet_host('menu sound')
+    wav = os.path.join(OUT, 'menu.wav')
+    q = Qemu(os.path.join(BUILD, 'os.img'), ['-m', '64', '-audiodev', f'wav,id=snd,path={wav}',
+                                             '-device', 'sb16,audiodev=snd'])
+    try:
+        time.sleep(6)
+        q.type('SOUND 0,121,10,8\n')
+        time.sleep(3)
+        menu_key(q, 'f12', 3.0)                     # open for 3 s: silence
+        for k in ['down'] * 4 + ['ret', 'down'] + ['left'] * 5:
+            menu_key(q, k)
+        menu_key(q, 'f12', 3.5)                     # the tone again, at volume 5
+    finally:
+        q.close()
+    win = analyse(wav)
+    tone = [i for i, (l, hz) in enumerate(win) if l > 600 and abs(hz - 260) <= 8]
+    runs, start = [], tone[0] if tone else 0
+    for prev, i in zip(tone, tone[1:] + [None]):
+        if i is None or i - prev > 3:               # a gap of three windows or more ends a stretch
+            runs.append((start, prev))
+            start = i
+    r.check('a tone, silence, the tone again', len(runs) == 2, f'stretches {runs}')
+    if len(runs) != 2:
+        return
+    gap = runs[1][0] - runs[0][1] - 1
+    r.check('the menu was silent for most of its 3 s', gap >= 8, f'{gap} quiet windows of 0.25 s')
+    med = lambda a, b: sorted(win[i][0] for i in range(a, b + 1))[(b - a) // 2]
+    first, second = med(runs[0][0] + 1, runs[0][1] - 1), med(runs[1][0] + 1, runs[1][1] - 1)
+    r.check('volume 5 is a quarter of 10', 0.15 * first < second < 0.35 * first, f'loudness {first} and {second}')
+    if not keep:
+        os.remove(wav)
+
+
+TESTS = [t_boot, t_menu, t_menu_sound, t_video_auto, t_video_vga, t_video_8, t_video_15, t_video_16, t_video_24, t_video_32, t_ata_plain, t_ata_decoy, t_ata_lba48, t_joysticks, t_pause_turbo_menu, t_speed_pit, t_speed_tsc, t_low_memory, t_panic,
          t_sound_hda, t_sound_hda_ich9, t_sound_ac97, t_sound_sb16, t_sound_sb8]
 
 
