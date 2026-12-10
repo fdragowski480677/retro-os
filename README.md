@@ -319,3 +319,8 @@ gdb build/kernel.elf -ex 'target remote :1234' -ex 'break kmain' -ex continue
   formatting, editor rules. The code here is a new implementation in C.
 - Atari, 65XE and the Atari logo are trademarks of their owners. This is
   an unaffiliated hobby project.
+
+## Licence
+
+RETRO OS is released under the MIT licence (see `LICENSE`). The character
+set in `font/atascii.txt` keeps its own notice, given in that file.
