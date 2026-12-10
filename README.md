@@ -110,8 +110,11 @@ with your program still there.
 ### Running Atari programs
 
 Put programs in `games/` and run `make`: they become drive `D1:` of the
-boot disk. Type `DOS` and press a letter to run one. `METEORS`, a small
-original game, is included (source in `samples/`).
+boot disk. Type `DOS` (or press F12) and pick one to run. Four small
+original programs are included, with their sources in `samples/`: `METEORS`
+(a shooter), `BUMPERS` (a game for two players: steer with joystick 0, and
+joystick 1 on W A S D after Scroll Lock), `LIGHTS` (a scroller with fine
+scrolling and display list interrupts) and `TUNE` (three voices of POKEY).
 
 | file | what |
 |---|---|
@@ -317,7 +320,8 @@ checks the text on the screen afterwards; `host/mtest.sh` does the same for
 6502 programs, and `host/utest.sh` for BASIC programs that use the hardware
 (`USR`, players, display lists and interrupts, handlers in `HATABS`),
 `host/dtest.sh` for the disk drives and `D:`, `host/ctest.sh` for the cassette,
-and `host/menutest.sh` for the F12 menu. With `RETRO_WAV=out.wav` set, the simulator records the
+`host/menutest.sh` for the F12 menu and `host/sampletest.sh` for the sample
+programs. With `RETRO_WAV=out.wav` set, the simulator records the
 sound, and `host/stest.sh` measures its pitch. `host/sndtest.c` checks the
 synthesizer alone.
 
