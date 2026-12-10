@@ -42,6 +42,7 @@ static int iocb_out;
 
 static void put(uint8_t c)
 {
+    basic_cost_char(iocb_out);
     if (!err)
         err = cio_put(iocb_out, c);
 }

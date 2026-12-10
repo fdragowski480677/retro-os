@@ -120,6 +120,18 @@ void expect(int token);
 fp_t fp_load(uint16_t addr);
 void fp_store(uint16_t addr, const fp_t *v);
 
+/* ---- bcost.c: what BASIC's work costs on a real machine ---- */
+enum {
+    C_STMT, C_CONST, C_VAR, C_STORE, C_INDEX, C_FPI, C_IFP, C_ADD, C_MUL,
+    C_DIV, C_POW, C_CMP, C_LOGIC, C_NEG, C_SIN, C_ATN, C_EXP, C_LOG, C_SQR,
+    C_INT, C_RND, C_FUNC, C_FASC, C_AFP, C_LINE, C_SEARCH, C_STRBYTE,
+    C_STRING, C_PUTCHAR, C_IOPUT, C_POKE, C_PIXEL, C_FILL, C_GRAPHICS, C_CIO,
+    C_FRAME, C_COUNT
+};
+void basic_cost(int what, unsigned n);    /* add n times the cost of `what` */
+void basic_cost_char(int iocb);           /* one character sent to a channel */
+uint32_t basic_cost_take(void);           /* cycles to spend now; starts again at 0 */
+
 /* ---- bexec.c ---- */
 void basic_throw(int err) __attribute__((noreturn));
 void bout(int iocb, uint8_t c);            /* PRINT a character */

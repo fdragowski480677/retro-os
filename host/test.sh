@@ -103,6 +103,11 @@ check '10 ? "TAPE OK"{RET}CSAVE{RET}{RET}NEW{RET}CLOAD{RET}{RET}RUN{RET}' 'TAPE 
 check '10 ? "KEPT"{RET}BYE{RET}{WAIT 10}{RESET}LIST{RET}' '10 ? "KEPT"'
 check '10 ? 1{RET}X=USR(58487){RET}? FRE(0){RET}' '37902'
 
+# timing: FOR I=1 TO 1000:NEXT I takes about 2.2 s (110 frames) on the real machine
+check 'T=PEEK(19)*256+PEEK(20):FOR I=1 TO 1000:NEXT I:D=PEEK(19)*256+PEEK(20)-T:? "OK";D>=105 AND D<=115{RET}{WAIT 400}' 'OK1'
+# ... and the cost follows the work: 100 SINs take far longer than a loop of nothing
+check 'T=PEEK(19)*256+PEEK(20):FOR I=1 TO 100:X=SIN(I):NEXT I:D=PEEK(19)*256+PEEK(20)-T:? "OK";D>=50{RET}{WAIT 400}' 'OK1'
+
 rm -f "$OUT.png" "$OUT.txt" "$OUT.err"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

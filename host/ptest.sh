@@ -68,7 +68,7 @@ check "$(s 'OPEN #1,8,0,"D:BAD-NAME"')" "ERROR-   165"
 check "$(s 'OPEN #1,4,0,"D:NOPE.TXT"')" "ERROR-   170"
 check "$(s 'XIO 254,#1,0,0,"D1:"')" "ERROR-   144"
 # a file that does not fit
-check "$(s 'OPEN #1,8,0,"D:BIG.DAT"' 'DIM A$(255):A$="X":A$(255)="X":A$(2)=A$')$(printf '%s{RET}{WAIT 400}' 'FOR I=1 TO 400:PRINT #1;A$:NEXT I:CLOSE #1')" "ERROR-   162"
+check "$(s 'OPEN #1,8,0,"D:BIG.DAT"' 'DIM A$(255):A$="X":A$(255)="X":A$(2)=A$')$(printf '%s{RET}{WAIT 2400}' 'FOR I=1 TO 400:PRINT #1;A$:NEXT I:CLOSE #1')" "ERROR-   162"
 cp $D/t.pak $D/w.pak
 
 # ---- mkpack: images, carrying over what was saved ------------------------------------------------

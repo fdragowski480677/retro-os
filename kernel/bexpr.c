@@ -79,6 +79,7 @@ unsigned eval_int(void)
 {
     fp_t v = eval_num();
     unsigned u;
+    basic_cost(C_FPI, 1);
     if (fp_fpi(&v, &u))
         basic_throw(E_VALUE);
     return u;
@@ -92,10 +93,12 @@ uint16_t eval_numvar_addr(int *is_array)
     uint16_t e = var_entry(var);
     if (is_array)
         *is_array = 0;
+    basic_cost(C_VAR, 1);
     if (!(vmem[e] & 0x40))
         return (uint16_t)(e + 2);
     if (!(vmem[e] & 1))
         basic_throw(E_DIM);
+    basic_cost(C_INDEX, 1);
     tp++;                                   /* the '(' */
     unsigned i = eval_int(), j = 0;
     if (vmem[tp] == T_ACOMMA) {
@@ -118,6 +121,7 @@ bstr_t eval_str(void)
     if (t == T_STR) {
         s.len = vmem[tp + 1];
         s.addr = (uint16_t)(tp + 2);
+        basic_cost(C_CONST, 1);
         tp = (uint16_t)(tp + 2 + s.len);
         return s;
     }
@@ -128,6 +132,7 @@ bstr_t eval_str(void)
             fp_t v = eval_num();
             char buf[16];
             int n = fp_format(&v, buf);
+            basic_cost(C_FASC, 1);
             s.addr = temp_alloc((unsigned)n);
             memcpy(vmem + s.addr, buf, (size_t)n);
             s.len = (uint16_t)n;
@@ -135,6 +140,7 @@ bstr_t eval_str(void)
             unsigned c = eval_int();
             if (c > 255)
                 basic_throw(E_VALUE);
+            basic_cost(C_FUNC, 1);
             s.addr = temp_alloc(1);
             vmem[s.addr] = (uint8_t)c;
             s.len = 1;
@@ -153,6 +159,7 @@ bstr_t eval_str(void)
         basic_throw(E_DIM);
     uint16_t base = (uint16_t)(bptr(STARP) + peekw((uint16_t)(e + 2)));
     unsigned len = peekw((uint16_t)(e + 4));
+    basic_cost(C_VAR, 1);
     s.addr = base;
     s.len = (uint16_t)len;
     if (vmem[tp] == T_SLPAR) {             /* A$(i) or A$(i,j) */
@@ -167,6 +174,7 @@ bstr_t eval_str(void)
         expect(T_RPAR);
         if (i == 0 || j > len || (two ? i > j : i > len + 1))
             basic_throw(E_STRLEN);
+        basic_cost(C_STRING, 1);
         s.addr = (uint16_t)(base + i - 1);
         s.len = (uint16_t)(j + 1 - i);
     }
@@ -176,7 +184,9 @@ bstr_t eval_str(void)
 static int str_compare(const bstr_t *a, const bstr_t *b)
 {
     unsigned n = a->len < b->len ? a->len : b->len;
+    basic_cost(C_STRING, 1);
     for (unsigned i = 0; i < n; i++) {
+        basic_cost(C_STRBYTE, 1);
         uint8_t x = vmem[a->addr + i], y = vmem[b->addr + i];
         if (x != y)
             return x < y ? -1 : 1;
@@ -194,6 +204,7 @@ static fp_t function(int f)
     if (f == F_ASC || f == F_VAL || f == F_LEN || f == F_ADR) {
         bstr_t s = eval_str();
         expect(T_RPAR);
+        basic_cost(C_FUNC, 1);
         switch (f) {
         case F_ASC:
             if (!s.len)
@@ -202,6 +213,7 @@ static fp_t function(int f)
             break;
         case F_VAL: {
             int p = 0;
+            basic_cost(C_AFP, 1);
             if (fp_parse(vmem + s.addr, s.len, &p, &r, 1) != 0)
                 basic_throw(E_BADSTR);
             break;
@@ -237,6 +249,7 @@ static fp_t function(int f)
         stack[n++] = (uint8_t)k;
         cpu.p &= (uint8_t)~FLAG_D;
         machine_call_with((uint16_t)addr, stack, n);
+        basic_cost(C_FUNC, 1);
         fp_from_uint(&r, peekw(FR0));
         return r;
     }
@@ -244,6 +257,12 @@ static fp_t function(int f)
     fp_t a = expr_or();
     expect(T_RPAR);
     unsigned n;
+    static const uint8_t fcost[F_LAST + 1] = {
+        [F_ATN] = C_ATN, [F_COS] = C_SIN, [F_SIN] = C_SIN, [F_EXP] = C_EXP,
+        [F_LOG] = C_LOG, [F_CLOG] = C_LOG, [F_SQR] = C_SQR, [F_INT] = C_INT,
+        [F_RND] = C_RND,
+    };
+    basic_cost(fcost[f] ? fcost[f] : C_FUNC, 1);
     switch (f) {
     case F_ATN:  check(fp_atn(&r, &a, deg_mode)); break;
     case F_COS:  check(fp_cos(&r, &a, deg_mode)); break;
@@ -282,6 +301,7 @@ static fp_t primary(void)
     if (t == T_NUM) {
         r = fp_load((uint16_t)(tp + 1));
         tp = (uint16_t)(tp + 7);
+        basic_cost(C_CONST, 1);
         return r;
     }
     if (t == T_LPAR) {
@@ -323,6 +343,7 @@ static fp_t expr_unary(void)
         tp++;
         fp_t v = expr_unary(), r;
         fp_neg(&r, &v);
+        basic_cost(C_NEG, 1);
         return r;
     }
     if (t == T_UPLUS) {
@@ -332,6 +353,7 @@ static fp_t expr_unary(void)
     if (t == T_NOT) {                       /* e.g. A=NOT B */
         tp++;
         fp_t v = expr_not();
+        basic_cost(C_LOGIC, 1);
         return truth(fp_is_zero(&v));
     }
     return primary();
@@ -343,6 +365,7 @@ static fp_t expr_pow(void)
     while (vmem[tp] == T_POW) {
         tp++;
         fp_t b = expr_unary();
+        basic_cost(C_POW, 1);
         check(fp_pow(&a, &a, &b));
     }
     return a;
@@ -357,6 +380,7 @@ static fp_t expr_mul(void)
             return a;
         tp++;
         fp_t b = expr_pow();
+        basic_cost(t == T_MUL ? C_MUL : C_DIV, 1);
         check(t == T_MUL ? fp_mul(&a, &a, &b) : fp_div(&a, &a, &b));
     }
 }
@@ -370,6 +394,7 @@ static fp_t expr_add(void)
             return a;
         tp++;
         fp_t b = expr_mul();
+        basic_cost(C_ADD, 1);
         check(t == T_ADD ? fp_add(&a, &a, &b) : fp_sub(&a, &a, &b));
     }
 }
@@ -384,6 +409,7 @@ static fp_t expr_rel(void)
         tp++;
         fp_t b = expr_add();
         int c = fp_cmp(&a, &b);
+        basic_cost(C_CMP, 1);
         switch (t) {
         case T_LE: a = truth(c <= 0); break;
         case T_NE: a = truth(c != 0); break;
@@ -400,6 +426,7 @@ static fp_t expr_not(void)
     if (vmem[tp] == T_NOT) {
         tp++;
         fp_t v = expr_not();
+        basic_cost(C_LOGIC, 1);
         return truth(fp_is_zero(&v));
     }
     return expr_rel();
@@ -411,6 +438,7 @@ static fp_t expr_and(void)
     while (vmem[tp] == T_AND) {
         tp++;
         fp_t b = expr_not();
+        basic_cost(C_LOGIC, 1);
         a = truth(!fp_is_zero(&a) && !fp_is_zero(&b));
     }
     return a;
@@ -422,6 +450,7 @@ static fp_t expr_or(void)
     while (vmem[tp] == T_OR) {
         tp++;
         fp_t b = expr_and();
+        basic_cost(C_LOGIC, 1);
         a = truth(!fp_is_zero(&a) || !fp_is_zero(&b));
     }
     return a;

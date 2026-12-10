@@ -44,6 +44,7 @@ void basic_throw(int err)
 
 void bout(int iocb, uint8_t c)
 {
+    basic_cost_char(iocb);
     int e = cio_put(iocb, c);
     if (e)
         basic_throw(e);
@@ -60,14 +61,17 @@ static void bout_num(int iocb, const fp_t *v)
 {
     char buf[16];
     fp_format(v, buf);
+    basic_cost(C_FASC, 1);
     bout_str(iocb, buf);
 }
 
 /* messages go to the screen and never throw */
 static void msg(const char *s)
 {
-    while (*s)
+    while (*s) {
+        basic_cost_char(0);
         cio_put(0, (uint8_t)*s++);
+    }
 }
 
 static void msg_num(unsigned n)
@@ -171,6 +175,8 @@ static void set_string(int var, const uint8_t *src, unsigned n)
     unsigned dim = peekw((uint16_t)(e + 6));
     if (n > dim)
         n = dim;
+    basic_cost(C_STRING, 1);
+    basic_cost(C_STRBYTE, n);
     memmove(vmem + bptr(STARP) + peekw((uint16_t)(e + 2)), src, n);
     pokew_raw((uint16_t)(e + 4), (uint16_t)n);
 }
@@ -203,6 +209,8 @@ static void let_string(void)
     bstr_t s = eval_str();
     unsigned room = end - start + 1, n = s.len < room ? s.len : room;
     uint16_t base = (uint16_t)(bptr(STARP) + peekw((uint16_t)(e + 2)));
+    basic_cost(C_STRING, 1);
+    basic_cost(C_STRBYTE, n);
     memmove(vmem + base + start - 1, vmem + s.addr, n);
     unsigned len = start - 1 + n;
     if (form == 2 && len < cur)
@@ -215,6 +223,7 @@ static void let_number(void)
     uint16_t a = eval_numvar_addr(0);
     expect(T_ASSIGN);
     fp_t v = eval_num();
+    basic_cost(C_STORE, 1);
     fp_store(a, &v);
 }
 
@@ -223,6 +232,8 @@ static void store_uint(unsigned value)     /* into the numeric variable at tp */
     uint16_t a = eval_numvar_addr(0);
     fp_t v;
     fp_from_uint(&v, value);
+    basic_cost(C_IFP, 1);
+    basic_cost(C_STORE, 1);
     fp_store(a, &v);
 }
 
@@ -298,6 +309,7 @@ static void st_input(void)
         uint16_t a = eval_numvar_addr(0);
         fp_t v;
         int p = pos;
+        basic_cost(C_AFP, 1);
         if (fp_parse(inbuf, len, &p, &v, 1) != 0)
             basic_throw(E_INPUT);
         while (p < len && inbuf[p] == ' ')
@@ -360,6 +372,8 @@ static void st_read(void)
             uint16_t a = eval_numvar_addr(0);
             fp_t v;
             int i = 0;
+            basic_cost(C_AFP, 1);
+            basic_cost(C_STORE, 1);
             if (fp_parse(vmem + p, q - p, &i, &v, 1) != 0)
                 basic_throw(E_INPUT);
             fp_store(a, &v);
@@ -398,6 +412,8 @@ static void st_for(void)
     uint16_t a = eval_numvar_addr(0);
     expect(T_ASSIGN);
     fp_t start = eval_num(), limit, step;
+    basic_cost(C_STORE, 1);
+    basic_cost(C_FRAME, 1);
     fp_store(a, &start);
     expect(T_TO);
     limit = eval_num();
@@ -444,6 +460,10 @@ static void st_next(void)
     }
     uint16_t entry = (uint16_t)(bptr(BMEMTOP) - 16), a = (uint16_t)(var_entry(var) + 2);
     fp_t limit = fp_load(entry), step = fp_load((uint16_t)(entry + 6)), v = fp_load(a);
+    basic_cost(C_VAR, 1);
+    basic_cost(C_ADD, 1);
+    basic_cost(C_STORE, 1);
+    basic_cost(C_CMP, 1);
     if (fp_add(&v, &v, &step))
         basic_throw(E_FP);
     fp_store(a, &v);
@@ -464,6 +484,7 @@ static void gosub(unsigned target)
     uint16_t dest = find_line(target, E_NOLINE);
     unsigned line = current_line();
     uint8_t e[4] = { 0, (uint8_t)line, (uint8_t)(line >> 8), (uint8_t)next_off };
+    basic_cost(C_FRAME, 1);
     rs_push(e, 4);
     line_addr = dest;
     stmt_off = 3;
@@ -541,6 +562,7 @@ static void st_dim(void)
             basic_throw(E_MEMORY);
         uint16_t at = bptr(RUNSTK);
         bmem_expand(at, size, RUNSTK);
+        basic_cost(C_STRBYTE, size);
         memset(vmem + at, 0, size);
         vmem[e] |= 1;
         pokew_raw((uint16_t)(e + 2), (uint16_t)(at - bptr(STARP)));
@@ -836,6 +858,7 @@ static void statement(uint8_t s)
         b = eval_int();
         if (b > 255)
             basic_throw(E_VALUE);
+        basic_cost(C_POKE, 1);
         bus_write((uint16_t)a, (uint8_t)b);
         break;
     case S_COLOR:
@@ -844,22 +867,30 @@ static void statement(uint8_t s)
         break;
     case S_GRAPHICS:
         a = eval_int();
+        basic_cost(C_GRAPHICS, 1);
         cio_close(6);
         io(cio_open(6, (uint8_t)(((a & 0x30) ^ 0x10) | 12), (uint8_t)(a & 15),
                     (const uint8_t *)"S:", 2));
         break;
     case S_PLOT:
         position();
+        basic_cost(C_PIXEL, 1);
         io(cio_put(6, plot_color));
         break;
     case S_POSITION:
         position();
         break;
-    case S_DRAWTO:
+    case S_DRAWTO: {
+        int x0 = peekw(COLCRS), y0 = vmem[ROWCRS];
         position();
+        int dx = (int)peekw(COLCRS) - x0, dy = (int)vmem[ROWCRS] - y0;
+        dx = dx < 0 ? -dx : dx;
+        dy = dy < 0 ? -dy : dy;
+        basic_cost(C_PIXEL, (unsigned)(dx > dy ? dx : dy) + 1);
         vmem[ATACHR] = plot_color;
         io(cio_xio(6, 17, 12, 0, (const uint8_t *)"S:", 2));
         break;
+    }
     case S_LOCATE: {
         position();
         comma();
@@ -893,10 +924,12 @@ static void statement(uint8_t s)
         b = eval_int(); comma();
         c = eval_int(); comma();
         spec_of(&spec);
+        basic_cost(C_CIO, 3);
         io(cio_open((int)a, (uint8_t)b, (uint8_t)c, vmem + spec.addr, spec.len));
         break;
     case S_CLOSE:
         expect(T_HASH);
+        basic_cost(C_CIO, 1);
         io(cio_close(iocb_channel()));
         break;
     case S_GET: {
@@ -904,6 +937,7 @@ static void statement(uint8_t s)
         int n = iocb_channel();
         comma();
         uint8_t v;
+        basic_cost(C_CIO, 1);
         io(cio_get(n, &v));
         store_uint(v);
         break;
@@ -915,6 +949,7 @@ static void statement(uint8_t s)
         a = eval_int();
         if (a > 255)
             basic_throw(E_VALUE);
+        basic_cost(C_CIO, 1);
         io(cio_put(n, (uint8_t)a));
         break;
     }
@@ -953,6 +988,9 @@ static void statement(uint8_t s)
         b = eval_int(); comma();
         c = eval_int(); comma();
         spec_of(&spec);
+        basic_cost(C_CIO, 1);
+        if (a == 18)
+            basic_cost(C_FILL, 40);
         io(cio_xio(n, (int)a, (uint8_t)b, (uint8_t)c, vmem + spec.addr, spec.len));
         break;
     }
@@ -976,13 +1014,6 @@ static void statement(uint8_t s)
 
 /* ---- the run loop ------------------------------------------------------------ */
 
-/* How long a statement takes on a real 65XE, in machine cycles. For now
- * the same for all of them; this one function is where to calibrate. */
-static uint32_t statement_cycles(uint8_t token)
-{
-    (void)token;
-    return 1600;
-}
 
 static void execute(void)
 {
@@ -1007,16 +1038,18 @@ static void execute(void)
         tp = (uint16_t)(s + 2);
         jumped = 0;
         expr_reset_temps();
+        basic_cost(C_STMT, 1);
         statement(vmem[s + 1]);
         if (!jumped)
             stmt_off = next_off;
-        machine_spend(statement_cycles(vmem[s + 1]));
+        machine_spend(basic_cost_take());   /* what the work cost on a real machine */
     }
 }
 
 /* Run from line_addr/stmt_off. Returns 1 if READY should be printed. */
 static int run(void)
 {
+    basic_cost_take();                      /* work done before is not part of the run */
     for (;;) {
         int code = ksetjmp(err_jmp);
         if (code == 0) {

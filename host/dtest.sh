@@ -90,7 +90,7 @@ for kind in "" "--ed"; do
     grep -qF "$FREE FREE SECTORS" $OUT.txt && ok || bad "free sectors of a python disk ($kind): $FREE" "$(show)"
     check "$(s 'DIM A$(40):OPEN #1,4,0,"D:H.TXT":INPUT #1,A$:PRINT A$:CLOSE #1')" "HELLO FROM PYTHON"
     check "$(slong 'OPEN #1,4,0,"D:R.BIN"' "$GETALL" 400)$(s 'PRINT "SUM ";T')" "SUM $RSUM"
-    check "$(slong 'OPEN #1,4,0,"D:L.DAT"' "$GETALL" 4000)$(s 'PRINT "SUM ";T')" "SUM $LSUM"
+    check "$(slong 'OPEN #1,4,0,"D:L.DAT"' "$GETALL" 9000)$(s 'PRINT "SUM ";T')" "SUM $LSUM"
 done
 
 # ---- rename, delete, lock, unlock, wildcards ----------------------------------------
@@ -153,7 +153,7 @@ unset RETRO_D2 RETRO_D2_SAVE
 
 # ---- enhanced density, made and formatted here ------------------------------------------------------
 export RETRO_D1=blank:ed RETRO_D1_SAVE=$S
-check "$(slong "$FMT" 'OPEN #1,8,0,"D:BIG.DAT":FOR I=1 TO 2000:PUT #1,I-256*INT(I/256):NEXT I:CLOSE #1' 400)$(s 'DIM A$(40):OPEN #1,6,0,"D:*.*":INPUT #1,A$:INPUT #1,A$:PRINT A$')" "994 FREE SECTORS"
+check "$(slong "$FMT" 'OPEN #1,8,0,"D:BIG.DAT":FOR I=1 TO 2000:PUT #1,I-256*INT(I/256):NEXT I:CLOSE #1' 1500)$(s 'DIM A$(40):OPEN #1,6,0,"D:*.*":INPUT #1,A$:INPUT #1,A$:PRINT A$')" "994 FREE SECTORS"
 disk_ok $S "BIG.DAT *2000" "994 free"
 file_is $S BIG.DAT "bytes(i%256 for i in range(1,2001))"
 export RETRO_D1=$S

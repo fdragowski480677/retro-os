@@ -168,12 +168,14 @@ int var_add(const uint8_t *name, int len)
 uint16_t line_find(unsigned number, int *exact)
 {
     uint16_t p = bptr(STMTAB);
+    basic_cost(C_SEARCH, 1);
     for (;;) {
         unsigned n = peekw(p);
         if (n >= number) {
             *exact = n == number;
             return p;
         }
+        basic_cost(C_LINE, 1);
         p = (uint16_t)(p + vmem[p + 2]);
     }
 }
